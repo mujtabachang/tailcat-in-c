@@ -3,8 +3,10 @@
 #pragma once
 
 #include "tailcat/data_plane.hpp"
+#include "tailcat/sftp_server.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,13 @@ struct EmbeddedSshOptions {
   // ordinary "ssh" service requires at least one key; no-auth-ssh leaves this
   // empty and sets allow_none instead.
   std::vector<std::string> authorized_key_blobs;
+
+  // Whether clients may run a shell or commands. SFTP is then available with
+  // the same access, unless `files` restricts it.
+  bool allow_shell = true;
+
+  // Serves SFTP from this directory only.
+  std::optional<FileService> files;
 
   bool verbose = false;
 };

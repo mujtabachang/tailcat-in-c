@@ -41,7 +41,14 @@ Authorized-key sources are loaded and validated at startup. Options on authorize
 
 The OpenSSH client disables normal host-key persistence for the synthetic Tailcat destination. Authentication of the transport therefore depends on possession/validation of the Tailcat connection material; do not substitute an untrusted `tc...` address.
 
-SFTP and the upstream rooted file-service policy are not yet implemented and must not be treated as available security boundaries.
+## File service
+
+`serve files` and `recv` confine SFTP to one directory. On POSIX, every path component is opened relative to its parent without following symlinks, and symlinks are expanded in userspace, so neither `..`, a symlink, nor a concurrent rename leads outside. On Windows, parent directories are held open during each operation and symlinks and junctions are refused. Clients cannot create symlinks that point outside the directory or set setuid, setgid, or sticky bits.
+
+- Without the `ssh` service, the file service skips SSH authentication: anyone able to establish the Tailcat session can use it. Use `--allow` to restrict it.
+- The `recv` drop box reveals nothing about existing files. `--accept-dirs` lets senders stat directories and learn whether some names exist.
+- There is no quota. A client that may write can fill the disk.
+- `ssh` and `no-auth-ssh` serve SFTP with the full access of the shell unless combined with `files`.
 
 ## DNS names
 
@@ -51,7 +58,7 @@ Native `tailcat=` TXT resolution rejects a Tailcat address hidden inside a DNS l
 
 The C++ data path is userspace-only and does not install kernel routes or a TUN interface. Current peer traffic remains DERP-relayed while being end-to-end WireGuard encrypted.
 
-Serving TCP ports, SSH, SOCKS, future file shares, or future exit-node functionality can expose powerful local resources. Apply least privilege and use `--allow` where appropriate.
+Serving TCP ports, SSH, SOCKS, files, or future exit-node functionality can expose powerful local resources. Apply least privilege and use `--allow` where appropriate.
 
 ## Untrusted input
 
@@ -61,7 +68,8 @@ Treat these as attacker-controlled:
 - DERP frames and rendezvous packets
 - decrypted IP/TCP/UDP packets
 - DERP-map JSON
-- SSH client requests and public keys
+- SSH and SFTP client requests and public keys
+- file names sent by an SFTP server
 - SOCKS requests
 - persisted key/configuration files writable by another user
 
@@ -71,6 +79,6 @@ Parsing, length checks, authentication state, and path confinement are security 
 
 The repository runs separate-runner C++↔C++ tests and pinned upstream Go↔C++ tests in both directions. Embedded SSH has a separate two-runner gate.
 
-Native dependencies are pinned. Releases build and test Linux, macOS, and Windows and publish checksums. Until direct-path, SFTP/file services, exit-node behavior, and the remaining parity work are complete, releases remain prereleases.
+Native dependencies are pinned. Releases build and test Linux, macOS, and Windows and publish checksums. Until direct-path, exit-node behavior, and the remaining parity work are complete, releases remain prereleases.
 
 A green build and interoperability test are quality gates, not a security audit.

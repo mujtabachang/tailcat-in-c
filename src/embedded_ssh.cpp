@@ -3,6 +3,9 @@
 
 #include "tailcat/embedded_ssh.hpp"
 
+#include "tailcat/sftp_server.hpp"
+#include "tailcat/socket_bridge.hpp"
+
 #include <libssh/callbacks.h>
 #include <libssh/libssh.h>
 #include <libssh/server.h>
@@ -110,170 +113,6 @@ std::string ensure_ssh_host_key() {
   (void)chmod(path.string().c_str(), S_IRUSR | S_IWUSR);
 #endif
   return path.string();
-}
-
-#ifdef _WIN32
-using NativeSocket = SOCKET;
-constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
-void ensure_winsock() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-      throw std::runtime_error("WSAStartup failed for embedded SSH");
-    }
-  });
-}
-void close_native_socket(NativeSocket s) noexcept {
-  if (s != kInvalidSocket) closesocket(s);
-}
-bool socket_would_block() {
-  const int e = WSAGetLastError();
-  return e == WSAEWOULDBLOCK || e == WSAEINTR;
-}
-#else
-using NativeSocket = int;
-constexpr NativeSocket kInvalidSocket = -1;
-void close_native_socket(NativeSocket s) noexcept {
-  if (s != kInvalidSocket) close(s);
-}
-bool socket_would_block() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
-#endif
-
-class OwnedSocket {
- public:
-  OwnedSocket() = default;
-  explicit OwnedSocket(NativeSocket socket) : socket_(socket) {}
-  ~OwnedSocket() { close_native_socket(socket_); }
-  OwnedSocket(const OwnedSocket&) = delete;
-  OwnedSocket& operator=(const OwnedSocket&) = delete;
-  OwnedSocket(OwnedSocket&& other) noexcept : socket_(other.release()) {}
-  OwnedSocket& operator=(OwnedSocket&& other) noexcept {
-    if (this != &other) {
-      close_native_socket(socket_);
-      socket_ = other.release();
-    }
-    return *this;
-  }
-  NativeSocket get() const noexcept { return socket_; }
-  NativeSocket release() noexcept {
-    const auto out = socket_;
-    socket_ = kInvalidSocket;
-    return out;
-  }
-  void close() noexcept {
-    close_native_socket(socket_);
-    socket_ = kInvalidSocket;
-  }
-  explicit operator bool() const noexcept { return socket_ != kInvalidSocket; }
- private:
-  NativeSocket socket_ = kInvalidSocket;
-};
-
-struct SocketPair {
-  OwnedSocket bridge;
-  OwnedSocket ssh;
-};
-
-void set_nonblocking(NativeSocket socket) {
-#ifdef _WIN32
-  u_long mode = 1;
-  if (ioctlsocket(socket, FIONBIO, &mode) != 0) {
-    throw std::runtime_error("failed to make embedded SSH bridge nonblocking");
-  }
-#else
-  const int flags = fcntl(socket, F_GETFL, 0);
-  if (flags < 0 || fcntl(socket, F_SETFL, flags | O_NONBLOCK) < 0) {
-    throw std::runtime_error("failed to make embedded SSH bridge nonblocking");
-  }
-#endif
-}
-
-SocketPair make_socket_pair() {
-#ifdef _WIN32
-  ensure_winsock();
-  OwnedSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-  if (!listener) throw std::runtime_error("socket failed for embedded SSH bridge");
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = 0;
-  if (bind(listener.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-      listen(listener.get(), 1) != 0) {
-    throw std::runtime_error("failed to create embedded SSH loopback bridge");
-  }
-  int length = static_cast<int>(sizeof(address));
-  if (getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-    throw std::runtime_error("getsockname failed for embedded SSH bridge");
-  }
-  OwnedSocket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-  if (!client) throw std::runtime_error("socket failed for embedded SSH bridge client");
-  if (connect(client.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
-    throw std::runtime_error("connect failed for embedded SSH loopback bridge");
-  }
-  OwnedSocket server(accept(listener.get(), nullptr, nullptr));
-  if (!server) throw std::runtime_error("accept failed for embedded SSH loopback bridge");
-  set_nonblocking(client.get());
-  return SocketPair{std::move(client), std::move(server)};
-#else
-  int pair[2] = {-1, -1};
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
-    throw std::runtime_error(std::string("socketpair: ") + std::strerror(errno));
-  }
-  OwnedSocket bridge(pair[0]);
-  OwnedSocket ssh(pair[1]);
-  set_nonblocking(bridge.get());
-  return SocketPair{std::move(bridge), std::move(ssh)};
-#endif
-}
-
-void shutdown_socket_write(NativeSocket socket) noexcept {
-#ifdef _WIN32
-  (void)shutdown(socket, SD_SEND);
-#else
-  (void)shutdown(socket, SHUT_WR);
-#endif
-}
-
-std::size_t socket_send_some(NativeSocket socket, std::span<const std::uint8_t> data) {
-  if (data.empty()) return 0U;
-#ifdef _WIN32
-  const auto amount = static_cast<int>(std::min<std::size_t>(data.size(), 1U << 20U));
-  const int n = send(socket, reinterpret_cast<const char*>(data.data()), amount, 0);
-#else
-  const auto amount = std::min<std::size_t>(data.size(), 1U << 20U);
-#ifdef MSG_NOSIGNAL
-  const auto n = send(socket, data.data(), amount, MSG_NOSIGNAL);
-#else
-  const auto n = send(socket, data.data(), amount, 0);
-#endif
-#endif
-  if (n > 0) return static_cast<std::size_t>(n);
-  if (n < 0 && socket_would_block()) return 0U;
-  throw std::runtime_error("embedded SSH bridge send failed");
-}
-
-enum class SocketReadKind { data, would_block, eof };
-struct SocketRead {
-  SocketReadKind kind = SocketReadKind::would_block;
-  std::vector<std::uint8_t> data;
-};
-
-SocketRead socket_read_some(NativeSocket socket) {
-  std::array<std::uint8_t, 16U * 1024U> buffer{};
-#ifdef _WIN32
-  const int n = recv(socket, reinterpret_cast<char*>(buffer.data()),
-                     static_cast<int>(buffer.size()), 0);
-#else
-  const auto n = recv(socket, buffer.data(), buffer.size(), 0);
-#endif
-  if (n > 0) {
-    return SocketRead{SocketReadKind::data,
-                      std::vector<std::uint8_t>(buffer.begin(), buffer.begin() + n)};
-  }
-  if (n == 0) return SocketRead{SocketReadKind::eof, {}};
-  if (socket_would_block()) return SocketRead{};
-  throw std::runtime_error("embedded SSH bridge receive failed");
 }
 
 bool accepted_env(std::string_view key) {
@@ -615,6 +454,9 @@ struct SessionContext {
   ssh_channel channel = nullptr;
   ssh_channel_callbacks_struct channel_callbacks{};
   std::unique_ptr<ChildProcess> process;
+  std::unique_ptr<SftpServer> sftp;
+  bool allow_shell = false;
+  std::optional<FileService> files;
   std::vector<std::pair<std::string, std::string>> environment;
   const std::vector<std::string>* authorized_key_blobs = nullptr;
   bool allow_none = false;
@@ -622,6 +464,8 @@ struct SessionContext {
   int pty_width = 80;
   int pty_height = 24;
   std::string error;
+
+  bool started() const noexcept { return process != nullptr || sftp != nullptr; }
 };
 
 int auth_none(ssh_session, const char*, void* userdata) {
@@ -676,7 +520,7 @@ int channel_env(ssh_session, ssh_channel, const char* name, const char* value,
                 void* userdata) {
   auto* context = static_cast<SessionContext*>(userdata);
   if (context == nullptr || name == nullptr || value == nullptr ||
-      !accepted_env(name) || context->process) {
+      !accepted_env(name) || context->started()) {
     return SSH_ERROR;
   }
   context->environment.emplace_back(name, value);
@@ -686,7 +530,7 @@ int channel_env(ssh_session, ssh_channel, const char* name, const char* value,
 int channel_pty(ssh_session, ssh_channel, const char* term, int width, int height,
                 int, int, void* userdata) {
   auto* context = static_cast<SessionContext*>(userdata);
-  if (context == nullptr || context->process) return SSH_ERROR;
+  if (context == nullptr || context->started() || !context->allow_shell) return SSH_ERROR;
   context->pty_requested = true;
   context->pty_width = width > 0 ? width : 80;
   context->pty_height = height > 0 ? height : 24;
@@ -705,7 +549,7 @@ int channel_window(ssh_session, ssh_channel, int width, int height, int, int,
 }
 
 int start_session_process(SessionContext* context, const char* command) {
-  if (context == nullptr || context->process) return SSH_ERROR;
+  if (context == nullptr || context->started() || !context->allow_shell) return SSH_ERROR;
   try {
     context->process = std::make_unique<ChildProcess>();
     context->process->start(command == nullptr ? std::string{} : std::string(command),
@@ -732,8 +576,72 @@ int channel_exec(ssh_session, ssh_channel, const char* command, void* userdata) 
   return start_session_process(static_cast<SessionContext*>(userdata), command);
 }
 
-int channel_subsystem(ssh_session, ssh_channel, const char*, void*) {
-  return SSH_ERROR;
+int channel_subsystem(ssh_session, ssh_channel, const char* subsystem, void* userdata) {
+  auto* context = static_cast<SessionContext*>(userdata);
+  if (context == nullptr || context->started() || subsystem == nullptr ||
+      std::string_view(subsystem) != "sftp") {
+    return SSH_ERROR;
+  }
+  try {
+    if (context->files) {
+      context->sftp = std::make_unique<SftpServer>(*context->files);
+    } else if (context->allow_shell) {
+      context->sftp = SftpServer::with_shell_access();
+    } else {
+      return SSH_ERROR;
+    }
+    return SSH_OK;
+  } catch (const std::exception&) {
+    return SSH_ERROR;
+  }
+}
+
+void finish_channel(ssh_session session, ssh_channel channel, int exit_status) {
+  (void)ssh_channel_request_send_exit_status(channel, exit_status);
+  (void)ssh_channel_send_eof(channel);
+  (void)ssh_channel_close(channel);
+  (void)ssh_blocking_flush(session, 10000);
+}
+
+enum class SftpProgress { idle, active, finished };
+
+// Moves SFTP bytes between the channel and the server. SFTP input is read
+// here rather than in channel_data, because leaving bytes in libssh's buffer is
+// what stops the client from sending faster than requests are served.
+SftpProgress pump_sftp(SessionContext& context) {
+  constexpr std::size_t kHighWater = 512U * 1024U;
+  auto& sftp = *context.sftp;
+  auto& out = sftp.output();
+  for (int round = 0; round < 64; ++round) {
+    bool progress = false;
+    while (out.size() < kHighWater && sftp.step()) progress = true;
+
+    bool eof = false;
+    if (sftp.buffered_input() < kHighWater) {
+      std::array<std::uint8_t, 32U * 1024U> buffer;
+      const int n = ssh_channel_read_nonblocking(context.channel, buffer.data(),
+                                                 static_cast<std::uint32_t>(buffer.size()), 0);
+      if (n == SSH_ERROR) throw std::runtime_error("SFTP channel read failed");
+      if (n > 0) {
+        sftp.input(std::span<const std::uint8_t>(buffer).first(static_cast<std::size_t>(n)));
+        progress = true;
+      }
+      eof = n <= 0 && ssh_channel_is_eof(context.channel) != 0;
+    }
+
+    // Writing no more than the window keeps libssh from blocking on it.
+    const std::size_t window = ssh_channel_window_size(context.channel);
+    const auto amount = std::min(out.size(), window);
+    if (amount > 0U) {
+      const int n = ssh_channel_write(context.channel, out.data(),
+                                      static_cast<std::uint32_t>(amount));
+      if (n < 0) throw std::runtime_error("SFTP channel write failed");
+      out.erase(out.begin(), out.begin() + n);
+      progress = progress || n > 0;
+    }
+    if (!progress) return eof && out.empty() ? SftpProgress::finished : SftpProgress::idle;
+  }
+  return SftpProgress::active;
 }
 
 ssh_channel channel_open(ssh_session session, void* userdata) {
@@ -766,6 +674,8 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
   SessionContext context;
   context.authorized_key_blobs = &options.authorized_key_blobs;
   context.allow_none = options.allow_none;
+  context.allow_shell = options.allow_shell;
+  context.files = options.files;
   try {
     binding = ssh_bind_new();
     session = ssh_new();
@@ -815,8 +725,18 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
       throw std::runtime_error("failed to create embedded SSH event loop");
     }
 
+    auto sftp_progress = SftpProgress::idle;
     while (ssh_is_connected(session)) {
-      if (ssh_event_dopoll(event, 20) == SSH_ERROR) break;
+      const int wait_ms = sftp_progress == SftpProgress::active ? 0 : 20;
+      if (ssh_event_dopoll(event, wait_ms) == SSH_ERROR) break;
+      if (context.sftp && context.channel != nullptr &&
+          !ssh_channel_is_closed(context.channel)) {
+        sftp_progress = pump_sftp(context);
+        if (sftp_progress == SftpProgress::finished) {
+          finish_channel(session, context.channel, 0);
+          break;
+        }
+      }
       if (context.process && context.channel != nullptr) {
         context.process->pump_output(context.channel);
         if (const auto code = context.process->poll_exit()) {
@@ -824,9 +744,7 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
             context.process->pump_output(context.channel);
             std::this_thread::sleep_for(2ms);
           }
-          (void)ssh_channel_request_send_exit_status(context.channel, *code);
-          (void)ssh_channel_send_eof(context.channel);
-          (void)ssh_channel_close(context.channel);
+          finish_channel(session, context.channel, *code);
           break;
         }
       }
@@ -839,6 +757,7 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
   }
 
   context.process.reset();
+  context.sftp.reset();
   if (context.channel != nullptr) {
     ssh_channel_free(context.channel);
     context.channel = nullptr;
@@ -857,19 +776,11 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
 
 struct EmbeddedSshServer::Impl {
   struct Connection {
-    std::shared_ptr<LwipTcpStream> tunnel;
-    OwnedSocket bridge;
+    SocketBridge bridge;
     std::shared_ptr<WorkerState> worker;
     std::thread thread;
-    std::vector<std::uint8_t> pending_to_ssh;
-    std::size_t pending_to_ssh_offset = 0U;
-    std::vector<std::uint8_t> pending_to_tunnel;
-    std::size_t pending_to_tunnel_offset = 0U;
-    bool bridge_write_shutdown = false;
-    bool bridge_eof = false;
-    bool tunnel_write_shutdown = false;
+    bool closing = false;
     bool finished = false;
-    bool error_reported = false;
   };
 
   TailcatServerDataPlane& data;
@@ -900,16 +811,14 @@ struct EmbeddedSshServer::Impl {
       auto tunnel = listener->accept();
       if (!tunnel) return;
       try {
-        auto pair = make_socket_pair();
+        SocketBridge bridge(tunnel);
         auto worker = std::make_shared<WorkerState>();
-        const auto key = host_key;
-        const auto session_options = options;
-        NativeSocket ssh_fd = pair.ssh.release();
-        std::thread thread([ssh_fd, key, session_options, worker] {
+        const NativeSocket ssh_fd = bridge.release_peer();
+        std::thread thread([ssh_fd, key = host_key, session_options = options, worker] {
           run_ssh_session(ssh_fd, key, session_options, worker);
         });
-        connections.push_back(Connection{std::move(tunnel), std::move(pair.bridge),
-                                         std::move(worker), std::move(thread)});
+        connections.push_back(
+            Connection{std::move(bridge), std::move(worker), std::move(thread)});
       } catch (...) {
         tunnel->close();
         throw;
@@ -918,75 +827,25 @@ struct EmbeddedSshServer::Impl {
   }
 
   void service(Connection& connection) {
-    if (connection.finished) return;
-    try {
-      if (connection.tunnel->failed()) {
-        connection.bridge.close();
-        connection.finished = true;
-        return;
+    // Read before pumping, so that everything the worker wrote is seen.
+    const bool worker_done = connection.worker->done.load(std::memory_order_acquire);
+    if (!connection.closing) {
+      try {
+        connection.bridge.pump();
+        connection.closing = worker_done && connection.bridge.drained();
+      } catch (const std::exception& e) {
+        if (options.verbose) std::cerr << "# embedded SSH bridge: " << e.what() << '\n';
+        connection.closing = true;
       }
-
-      if (connection.pending_to_ssh_offset == connection.pending_to_ssh.size()) {
-        connection.pending_to_ssh = connection.tunnel->read_available();
-        connection.pending_to_ssh_offset = 0U;
-      }
-      if (connection.pending_to_ssh_offset < connection.pending_to_ssh.size()) {
-        const std::span<const std::uint8_t> remaining(
-            connection.pending_to_ssh.data() + connection.pending_to_ssh_offset,
-            connection.pending_to_ssh.size() - connection.pending_to_ssh_offset);
-        connection.pending_to_ssh_offset += socket_send_some(connection.bridge.get(), remaining);
-      }
-      if (connection.tunnel->eof() && !connection.bridge_write_shutdown) {
-        shutdown_socket_write(connection.bridge.get());
-        connection.bridge_write_shutdown = true;
-      }
-
-      if (connection.pending_to_tunnel_offset == connection.pending_to_tunnel.size() &&
-          !connection.bridge_eof) {
-        const auto read = socket_read_some(connection.bridge.get());
-        if (read.kind == SocketReadKind::data) {
-          connection.pending_to_tunnel = read.data;
-          connection.pending_to_tunnel_offset = 0U;
-        } else if (read.kind == SocketReadKind::eof) {
-          connection.bridge_eof = true;
-          if (!connection.tunnel_write_shutdown) {
-            connection.tunnel->shutdown_write();
-            connection.tunnel_write_shutdown = true;
-          }
-        }
-      }
-      if (connection.pending_to_tunnel_offset < connection.pending_to_tunnel.size()) {
-        const std::span<const std::uint8_t> remaining(
-            connection.pending_to_tunnel.data() + connection.pending_to_tunnel_offset,
-            connection.pending_to_tunnel.size() - connection.pending_to_tunnel_offset);
-        connection.pending_to_tunnel_offset += connection.tunnel->write(remaining);
-      }
-
-      if (connection.worker->done.load(std::memory_order_acquire)) {
-        std::string worker_error;
-        {
-          std::lock_guard<std::mutex> lock(connection.worker->mutex);
-          worker_error = connection.worker->error;
-        }
-        if (options.verbose && !worker_error.empty() && !connection.error_reported) {
-          std::cerr << "# embedded SSH session: " << worker_error << '\n';
-          connection.error_reported = true;
-        }
-        if (connection.pending_to_tunnel_offset == connection.pending_to_tunnel.size()) {
-          connection.bridge.close();
-          connection.tunnel->close();
-          if (connection.thread.joinable()) connection.thread.join();
-          connection.finished = true;
-        }
-      }
-    } catch (const std::exception& e) {
-      if (options.verbose) std::cerr << "# embedded SSH bridge: " << e.what() << '\n';
-      connection.bridge.close();
-      connection.tunnel->close();
-      if (connection.worker->done.load(std::memory_order_acquire) && connection.thread.joinable()) {
-        connection.thread.join();
-      }
-      connection.finished = true;
+      // Closing the bridge also makes a worker that is still running stop.
+      if (connection.closing) connection.bridge.close();
+    }
+    if (!connection.closing || !worker_done) return;
+    connection.thread.join();
+    connection.finished = true;
+    const std::lock_guard<std::mutex> lock(connection.worker->mutex);
+    if (options.verbose && !connection.worker->error.empty()) {
+      std::cerr << "# embedded SSH session: " << connection.worker->error << '\n';
     }
   }
 

@@ -45,5 +45,6 @@ int main() {
 
   assert(tailcat::usage().find("native C++20") != std::string::npos);
   assert(tailcat::usage().find("--key=PATH") != std::string::npos);
+  assert(tailcat::usage().find("--files=DIR") != std::string::npos);
   return 0;
 }

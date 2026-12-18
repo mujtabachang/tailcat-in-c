@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -223,6 +224,33 @@ std::optional<RemoteSpec> parse_tailcat_remote(std::string_view operand) {
   return out;
 }
 
+// OpenSSH 8.7 added "scp -s" to select SFTP, the only protocol the files
+// service speaks, and 9.0 made it the default. Older clients can still use the
+// legacy protocol against a server that offers a shell.
+bool scp_supports_sftp_flag() {
+#ifdef _WIN32
+  FILE* pipe = _popen("scp -s -- 2>&1", "r");
+#else
+  FILE* pipe = popen("scp -s -- 2>&1", "r");
+#endif
+  if (pipe == nullptr) return false;
+  std::string output;
+  std::array<char, 1024> buffer{};
+  while (const auto n = std::fread(buffer.data(), 1U, buffer.size(), pipe)) {
+    output.append(buffer.data(), n);
+  }
+#ifdef _WIN32
+  (void)_pclose(pipe);
+#else
+  (void)pclose(pipe);
+#endif
+  for (const char* message : {"unknown option -- s", "illegal option -- s",
+                              "invalid option -- s"}) {
+    if (output.find(message) != std::string::npos) return false;
+  }
+  return true;
+}
+
 std::vector<std::string> ssh_transport_options(const std::string& proxy) {
   return {
       "-o", "UpdateHostKeys no",
@@ -339,9 +367,8 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
       operands.push_back(arg);
       continue;
     }
-    if (remote) {
-      throw std::invalid_argument(
-          "cp currently supports exactly one Tailcat remote operand");
+    if (remote && remote->address != candidate->address) {
+      throw std::invalid_argument("all remote cp paths must name the same server");
     }
     remote = *candidate;
     std::string rewritten;
@@ -360,6 +387,7 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
   const auto proxy = ssh_proxy_command(current_executable_path(), remote->address,
                                        port, verbose, key_name);
   std::vector<std::string> scp_args = {"scp"};
+  if (scp_supports_sftp_flag()) scp_args.emplace_back("-s");
   const auto options = ssh_transport_options(proxy);
   scp_args.insert(scp_args.end(), options.begin(), options.end());
   scp_args.insert(scp_args.end(), operands.begin(), operands.end());
