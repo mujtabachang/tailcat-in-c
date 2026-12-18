@@ -6,6 +6,7 @@
 #include "tailcat/crypto.hpp"
 #include "tailcat/derp_map.hpp"
 #include "tailcat/forward_command.hpp"
+#include "tailcat/ls_command.hpp"
 #include "tailcat/protocol.hpp"
 #include "tailcat/saved_key.hpp"
 #include "tailcat/socks_command.hpp"
@@ -205,6 +206,7 @@ std::optional<int> run_extra_command(std::string_view command,
                                      bool verbose,
                                      std::string_view key_name) {
   if (command == "cp") return run_scp_command(args, verbose, key_name);
+  if (command == "ls") return run_ls_command(args, verbose, key_name);
   if (command == "browse") return run_browse_command(args, verbose);
   if (command == "resolve") return run_resolve(args);
   if (command == "socks") return run_socks_command(args, verbose, key_name);

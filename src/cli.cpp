@@ -3,6 +3,7 @@
 
 #include "tailcat/cli.hpp"
 #include "tailcat/address_resolver.hpp"
+#include "tailcat/client_session.hpp"
 #include "tailcat/crypto.hpp"
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
@@ -15,6 +16,7 @@
 #include "tailcat/protocol.hpp"
 #include "tailcat/rendezvous.hpp"
 #include "tailcat/saved_key.hpp"
+#include "tailcat/sftp_server.hpp"
 #include "tailcat/ssh_authorized_keys.hpp"
 #include "tailcat/ssh_command.hpp"
 
@@ -32,7 +34,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -45,17 +46,10 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr std::string_view kVersion = TAILCAT_VERSION;
-constexpr std::string_view kDefaultDerpMap = "https://tailcat.dev/derpmap.json";
 
 bool is_help(std::string_view arg) { return arg == "-h" || arg == "--help"; }
 bool is_version(std::string_view arg) {
   return arg == "-V" || arg == "--version" || arg == "version";
-}
-
-int unavailable(std::string_view command) {
-  std::cerr << "tailcat: '" << command
-            << "' is not enabled in this native build yet.\n";
-  return 2;
 }
 
 std::string key_hex(const Key32& key) {
@@ -63,31 +57,6 @@ std::string key_hex(const Key32& key) {
   out << std::hex << std::setfill('0');
   for (const auto b : key) out << std::setw(2) << static_cast<unsigned>(b);
   return out.str();
-}
-
-NodeKeyPair runtime_identity(const std::string& key_name) {
-  if (key_name == "new") return generate_node_key();
-  if (!key_name.empty()) return load_saved_tailcat_key(key_name).identity;
-  if (saved_tailcat_key_exists("client-default")) {
-    return load_saved_tailcat_key("client-default").identity;
-  }
-  return generate_node_key();
-}
-
-DerpRegion resolve_region(const ConnInfo& info) {
-  if (!info.regions.empty()) {
-    if (info.region_id != 0) {
-      for (const auto& region : info.regions) {
-        if (region.region_id == info.region_id) return region;
-      }
-    }
-    return info.regions.front();
-  }
-  if (info.region_id == 0) {
-    throw std::runtime_error("tailcat address contains no DERP region");
-  }
-  return region_by_id(fetch_derp_map(std::string(kDefaultDerpMap)),
-                      info.region_id);
 }
 
 std::uint16_t parse_port(std::string_view text) {
@@ -296,7 +265,7 @@ ServerBootstrap make_server_bootstrap(std::optional<bool> psk_override,
   }
   out.disco = derive_disco_key(out.identity.private_key);
 
-  const auto map = fetch_derp_map(std::string(kDefaultDerpMap));
+  const auto map = fetch_derp_map();
   out.region = saved_region != 0 ? region_by_id(map, saved_region)
                                  : select_derp_region(map);
   out.node = primary_derp_node(out.region);
@@ -377,6 +346,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   std::string ssh_authorized_key_sources;
   bool ssh_service = false;
   bool no_auth_ssh_service = false;
+  std::optional<FileService> files;
   std::vector<std::uint16_t> ports;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto& arg = args[i];
@@ -399,6 +369,13 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
       if (ssh_authorized_key_sources.empty()) {
         throw std::invalid_argument("--ssh-authorized-keys requires a value");
       }
+    } else if (arg == "--files") {
+      if (++i >= args.size()) throw std::invalid_argument("--files requires a value");
+      files = parse_files_flag(args[i]);
+    } else if (arg.rfind("--files=", 0) == 0) {
+      files = parse_files_flag(arg.substr(8U));
+    } else if (arg == "files") {
+      if (!files) files = parse_files_flag("");
     } else if (arg == "ssh") {
       ssh_service = true;
     } else if (arg == "no-auth-ssh") {
@@ -410,9 +387,9 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     }
   }
 
-  if (!ssh_service && !no_auth_ssh_service && ports.empty()) {
+  if (!ssh_service && !no_auth_ssh_service && !files && ports.empty()) {
     throw std::invalid_argument(
-        "serve requires ssh, no-auth-ssh, or one or more TCP ports");
+        "serve requires ssh, no-auth-ssh, files, or one or more TCP ports");
   }
   if (ssh_service && no_auth_ssh_service) {
     throw std::invalid_argument(
@@ -429,7 +406,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     throw std::invalid_argument(
         "--ssh-authorized-keys requires the 'ssh' service");
   }
-  const bool embedded_ssh_service = ssh_service || no_auth_ssh_service;
+  const bool embedded_ssh_service = ssh_service || no_auth_ssh_service || files;
   if (embedded_ssh_service &&
       std::find(ports.begin(), ports.end(), 22U) != ports.end()) {
     throw std::invalid_argument(
@@ -451,7 +428,11 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   std::unique_ptr<ServedTcpPorts> forwarding;
   if (embedded_ssh_service) {
     EmbeddedSshOptions options;
-    options.allow_none = no_auth_ssh_service;
+    // Alone, the file service relies on the Tailcat address and --allow, like
+    // no-auth-ssh. Alongside "ssh" it needs an authorized key too.
+    options.allow_none = !ssh_service;
+    options.allow_shell = ssh_service || no_auth_ssh_service;
+    options.files = files;
     options.verbose = verbose;
     if (ssh_service) {
       options.authorized_key_blobs =
@@ -462,6 +443,10 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   }
   if (!ports.empty()) forwarding = std::make_unique<ServedTcpPorts>(data, ports);
 
+  if (files) {
+    std::cerr << "# Serving files from " << files->directory << " ("
+              << file_serve_mode_name(files->mode) << ")\n";
+  }
   log_server_address(server, verbose);
   if (verbose) {
     if (allow_keys) {
@@ -469,7 +454,9 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     }
     if (embedded_ssh) {
       std::cerr << "# serving embedded "
-                << (ssh_service ? "public-key-authenticated SSH" : "no-auth SSH")
+                << (ssh_service           ? "public-key-authenticated SSH"
+                    : no_auth_ssh_service ? "no-auth SSH"
+                                          : "SFTP")
                 << " on Tailcat TCP port 22\n";
     }
     if (forwarding) {
@@ -490,6 +477,34 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     if (embedded_ssh) embedded_ssh->poll();
     if (forwarding) forwarding->poll();
   }
+}
+
+// "recv [--accept-dirs] [serve options] [DIR]" serves DIR as a drop box.
+int run_recv(const std::vector<std::string>& args, bool verbose,
+             const std::string& key_name) {
+  std::vector<std::string> serve_args;
+  std::optional<std::string> directory;
+  std::string_view suffix = ":wo";
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    if (arg == "--accept-dirs") {
+      suffix = ":wo+";
+    } else if (arg == "--files" || arg.rfind("--files=", 0) == 0) {
+      throw std::invalid_argument("recv takes the directory as an argument, not --files");
+    } else if (arg == "--allow") {
+      serve_args.push_back(arg);
+      if (++i >= args.size()) throw std::invalid_argument("--allow requires a value");
+      serve_args.push_back(args[i]);
+    } else if (arg.empty() || arg[0] == '-') {
+      serve_args.push_back(arg);
+    } else if (directory) {
+      throw std::invalid_argument("recv takes at most one directory argument");
+    } else {
+      directory = arg;
+    }
+  }
+  serve_args.push_back("--files=" + directory.value_or(".") + std::string(suffix));
+  return run_serve(serve_args, verbose, key_name);
 }
 
 }  // namespace
@@ -540,8 +555,8 @@ std::string usage() {
       << "Usage:\n"
       << "  tailcat [options]                         Listen for a pipe connection\n"
       << "  tailcat <tc-address|dns-name> [port]      Connect to a peer\n"
-      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|PORT)...\n"
-      << "                                             Serve embedded SSH and/or proxy TCP\n"
+      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|PORT)...\n"
+      << "                                             Serve SSH, files, and/or proxied TCP\n"
       << "  tailcat ssh [-p PORT] [user@]<tc-address> [command ...]\n"
       << "                                             Run system OpenSSH through Tailcat\n"
       << "  tailcat cp [scp options] SOURCE DEST      Copy with system scp through Tailcat\n"
@@ -554,7 +569,10 @@ std::string usage() {
       << "  tailcat genkey --list                     List named saved identities\n"
       << "  tailcat genkey --delete --key=NAME|PATH   Delete a saved identity\n"
       << "  tailcat printpub                          Print selected client public key\n"
-      << "  tailcat recv ...                          Receive files\n"
+      << "  tailcat recv [--accept-dirs] [serve-options] [DIR]\n"
+      << "                                             Receive files into a write-only drop box\n"
+      << "  tailcat ls [-l] <tc-address|dns-name>[:PATH]\n"
+      << "                                             List files on a server\n"
       << "  tailcat socks ...                         Run a SOCKS proxy\n"
       << "  tailcat ping <tc-address|dns-name>        Probe a peer over DERP\n"
       << "  tailcat parse <tc-address>                Decode a tailcat address\n\n"
@@ -562,7 +580,10 @@ std::string usage() {
       << "  --allow=NODEKEY,...          Allow only these authenticated Tailcat peers\n"
       << "  --psk=true|false             Include/omit the WireGuard PSK\n"
       << "  --ssh-authorized-keys=SRC    SSH key file, literal key, or alice@github\n"
-      << "                               (required for the 'ssh' service)\n\n"
+      << "                               (required for the 'ssh' service)\n"
+      << "  --files=DIR[:MODE]           Serve DIR over SFTP; MODE is ro (default), rw,\n"
+      << "                               wo (flat drop box), or wo+ (drop box with\n"
+      << "                               directories)\n\n"
       << "Options:\n"
       << "  -h, --help       Show this help\n"
       << "  -V, --version    Show version\n"
@@ -588,6 +609,7 @@ int run(const CommandLine& cli) {
   if (cli.command == "parse") return run_parse(cli.args);
   if (cli.command == "ping") return run_ping(cli.args, cli.verbose, cli.key_path);
   if (cli.command == "serve") return run_serve(cli.args, cli.verbose, cli.key_path);
+  if (cli.command == "recv") return run_recv(cli.args, cli.verbose, cli.key_path);
   if (cli.command == "forward") {
     return run_forward_command(cli.args, cli.verbose);
   }
@@ -601,9 +623,6 @@ int run(const CommandLine& cli) {
           run_extra_command(cli.command, cli.args, cli.verbose, cli.key_path)) {
     return *extra;
   }
-
-  static const std::unordered_set<std::string> commands = {"recv", "ls"};
-  if (commands.contains(cli.command)) return unavailable(cli.command);
 
   std::cerr << "tailcat: unknown command or address: " << cli.command << "\n\n"
             << usage();

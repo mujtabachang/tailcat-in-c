@@ -189,7 +189,13 @@ add_library(tailcat_core STATIC
   src/data_plane.cpp
   src/host_tcp.cpp
   src/port_forward.cpp
-  src/local_forward.cpp)
+  src/local_forward.cpp
+  src/rooted_fs_posix.cpp
+  src/rooted_fs_windows.cpp
+  src/sftp_server.cpp
+  src/socket_bridge.cpp
+  src/client_session.cpp
+  src/ls_command.cpp)
 target_include_directories(tailcat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(tailcat_core PUBLIC cxx_std_20)
 target_compile_definitions(tailcat_core PRIVATE TAILCAT_VERSION="${TAILCAT_VERSION}")
@@ -289,6 +295,10 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_socks_command_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_socks_command COMMAND tailcat_socks_command_tests)
 
+    add_executable(tailcat_sftp_server_tests tests/sftp_server_test.cpp)
+    target_link_libraries(tailcat_sftp_server_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_sftp_server COMMAND tailcat_sftp_server_tests)
+
     set(TAILCAT_TEST_TARGETS
       tailcat_tests tailcat_address_resolver_tests tailcat_protocol_tests
       tailcat_ip_tests tailcat_lwip_tests tailcat_lwip_tcp_tests
@@ -296,7 +306,7 @@ if(TAILCAT_BUILD_TESTS)
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
       tailcat_data_plane_tests tailcat_host_tcp_tests tailcat_ssh_command_tests
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
-      tailcat_socks_command_tests)
+      tailcat_socks_command_tests tailcat_sftp_server_tests)
     foreach(test_target IN LISTS TAILCAT_TEST_TARGETS)
       if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)

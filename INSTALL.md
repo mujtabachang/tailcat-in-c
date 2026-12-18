@@ -89,4 +89,4 @@ The latter grants shell access to any peer that can establish the Tailcat sessio
 
 The DERP/WireGuard/lwIP TCP data path is live-tested against both the C++ implementation and a pinned upstream Go Tailcat reference. Embedded SSH remote exec and Unix PTY behavior are also tested between separate runners.
 
-Still incomplete: SFTP/`files`/`recv`/`ls`, Windows ConPTY parity, SOCKS UDP, exit-node forwarding, full application UDP forwarding, SSH DNS safety probing, and direct NAT traversal. See [README.md](README.md) for the current matrix.
+Still incomplete: Windows ConPTY parity, SOCKS UDP, exit-node forwarding, full application UDP forwarding, SSH DNS safety probing, and direct NAT traversal. See [README.md](README.md) for the current matrix.

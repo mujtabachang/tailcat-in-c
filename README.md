@@ -26,9 +26,9 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | Userspace UDP | 🟡 | lwIP UDP sockets and packet tests exist; full application UDP forwarding is not complete |
 | SOCKS5 | 🟡 | TCP CONNECT through a fixed Tailcat peer works; UDP ASSOCIATE and full upstream destination behavior remain |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
-| Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, Unix PTY/window resize; Windows ConPTY and SFTP remain |
-| `cp` | 🟡 | System `scp` client is wired through Tailcat; full compatibility depends on the still-pending SFTP subsystem |
-| `files`, `recv`, `ls` | ❌ | Rooted SFTP and file-service policy parity are not implemented yet |
+| Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, SFTP, Unix PTY/window resize; Windows ConPTY remains |
+| `cp` | ✅ | System `scp` over SFTP through Tailcat |
+| `files`, `recv`, `ls` | ✅ | Rooted SFTP service with read-only, read-write, and write-only drop-box modes; native SFTP listing |
 | Exit-node forwarding | ❌ | Arbitrary destination TCP/UDP forwarding is not implemented yet |
 | Direct NAT traversal | ❌ | Encrypted traffic currently stays DERP-relayed; STUN/disco/direct UDP path upgrade remains |
 
@@ -74,13 +74,37 @@ tailcat ssh tc... uname -a
 
 Tailcat launches the system OpenSSH client with Tailcat as its `ProxyCommand`. The proxy stream is unbuffered and binary-safe.
 
-File-copy client plumbing uses the same transport:
+## Files
+
+Serve a directory. It is read-only unless you add `:rw`:
 
 ```sh
-tailcat cp ./report.pdf tc...:/tmp/report.pdf
+tailcat serve files                  # current directory
+tailcat serve --files=/pub:rw files
 ```
 
-The embedded SFTP server is still pending, so `cp` is not yet considered full upstream parity.
+List and copy from another machine:
+
+```sh
+tailcat ls -l tc...
+tailcat cp tc...:report.pdf .
+tailcat cp -r ./photos tc...:photos
+```
+
+`cp` runs the system `scp`, so file services need OpenSSH 8.7 or later on the client. `ls` speaks SFTP itself and needs no OpenSSH.
+
+To receive files, run a write-only drop box. Senders cannot list it, read anything back, or touch existing files, and each upload gets a new server-chosen name:
+
+```sh
+tailcat recv ~/inbox
+tailcat recv --accept-dirs ~/inbox   # also accept directory trees
+```
+
+With `--accept-dirs`, uploads keep their names when those are free, so senders can learn whether some names already exist.
+
+Clients cannot leave the served directory through `..` or symlinks. On Windows, symlinks and junctions inside it are not followed at all. Like `no-auth-ssh`, the file service is open to anyone who has the address, so restrict it with `--allow` when needed. Serving `ssh` and `files` together requires an authorized key and limits SFTP, but not the shell, to the directory.
+
+`ssh` and `no-auth-ssh` servers also offer SFTP, with the same access as their shell and paths relative to the home directory.
 
 ## Basic transport examples
 
@@ -170,7 +194,7 @@ The shipped program is C/C++. CMake pins the native dependencies used by the imp
 
 DERP currently carries rendezvous and encrypted peer packets. WireGuard provides end-to-end encryption; DERP sees ciphertext. Direct STUN/disco/NAT traversal is the major remaining transport-parity item.
 
-The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat reference and verifies both cross-language directions on separate GitHub runners. `.github/workflows/ssh-interop.yml` separately exercises the embedded C++ SSH server, including remote exec, SSH public-key authentication, and a Unix PTY session.
+The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat reference and verifies both cross-language directions on separate GitHub runners. `.github/workflows/ssh-interop.yml` separately exercises the embedded C++ SSH server, including remote exec, file copies and listings, SSH public-key authentication, and a Unix PTY session.
 
 ## Releases
 
