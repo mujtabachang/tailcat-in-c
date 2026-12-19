@@ -28,7 +28,12 @@ class HostTcpStream {
   // Blocks until bytes arrive, EOF, or an error. Empty means EOF.
   std::vector<std::uint8_t> read_some(std::size_t max_bytes = 16U * 1024U);
   void write_all(std::span<const std::uint8_t> data);
+  // Sends what the socket accepts without blocking. Returns the number of bytes
+  // sent, which is zero while its buffer is full.
+  std::size_t write_some(std::span<const std::uint8_t> data);
   void shutdown_write();
+  // Ends the connection in both directions and wakes a thread blocked in
+  // read_some().
   void close() noexcept;
   bool open() const noexcept;
 

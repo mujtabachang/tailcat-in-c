@@ -166,6 +166,7 @@ endif()
 
 add_library(tailcat_core STATIC
   src/address_resolver.cpp
+  src/bounded_io.cpp
   src/cli.cpp
   src/embedded_ssh.cpp
   src/extra_commands.cpp
@@ -187,6 +188,7 @@ add_library(tailcat_core STATIC
   src/lwip_stack.cpp
   src/lwip_udp.cpp
   src/data_plane.cpp
+  src/host_relay.cpp
   src/host_tcp.cpp
   src/port_forward.cpp
   src/local_forward.cpp
@@ -279,6 +281,15 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_host_tcp_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_host_tcp COMMAND tailcat_host_tcp_tests)
 
+    add_executable(tailcat_bounded_io_tests tests/bounded_io_test.cpp)
+    target_link_libraries(tailcat_bounded_io_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_bounded_io COMMAND tailcat_bounded_io_tests)
+
+    add_executable(tailcat_host_relay_tests tests/host_relay_test.cpp)
+    target_link_libraries(tailcat_host_relay_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_host_relay COMMAND tailcat_host_relay_tests)
+    set_tests_properties(tailcat_bounded_io tailcat_host_relay PROPERTIES TIMEOUT 120)
+
     add_executable(tailcat_ssh_command_tests tests/ssh_command_test.cpp)
     target_link_libraries(tailcat_ssh_command_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_ssh_command COMMAND tailcat_ssh_command_tests)
@@ -306,7 +317,8 @@ if(TAILCAT_BUILD_TESTS)
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
       tailcat_data_plane_tests tailcat_host_tcp_tests tailcat_ssh_command_tests
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
-      tailcat_socks_command_tests tailcat_sftp_server_tests)
+      tailcat_socks_command_tests tailcat_sftp_server_tests
+      tailcat_bounded_io_tests tailcat_host_relay_tests)
     foreach(test_target IN LISTS TAILCAT_TEST_TARGETS)
       if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)

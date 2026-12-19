@@ -3,6 +3,7 @@
 
 #include "tailcat/cli.hpp"
 #include "tailcat/address_resolver.hpp"
+#include "tailcat/bounded_io.hpp"
 #include "tailcat/client_session.hpp"
 #include "tailcat/crypto.hpp"
 #include "tailcat/data_plane.hpp"
@@ -23,11 +24,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -86,33 +85,6 @@ int run_parse(const std::vector<std::string>& args) {
   return 0;
 }
 
-struct InputState {
-  std::mutex mutex;
-  std::deque<std::vector<std::uint8_t>> chunks;
-  bool done = false;
-  std::string error;
-};
-
-std::shared_ptr<InputState> start_stdin_reader() {
-  auto state = std::make_shared<InputState>();
-  std::thread([state] {
-    try {
-      for (;;) {
-        auto chunk = read_stdin_some();
-        if (chunk.empty()) break;
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->chunks.push_back(std::move(chunk));
-      }
-    } catch (const std::exception& e) {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->error = e.what();
-    }
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->done = true;
-  }).detach();
-  return state;
-}
-
 int run_client(std::string_view address_argument,
                const std::vector<std::string>& args, bool verbose,
                const std::string& key_name) {
@@ -154,29 +126,35 @@ int run_client(std::string_view address_argument,
     (void)data.pump_for(20ms);
   }
 
-  const auto input = start_stdin_reader();
+  BackgroundReader input(read_stdin_some);
+  // Stdout gets its own thread because the program reading it may be blocked
+  // writing to our stdin, which only this loop drains.
+  BackgroundWriter output(write_stdout_all);
+  const auto check_output = [&output] {
+    if (const auto error = output.error(); !error.empty()) {
+      throw std::runtime_error(error);
+    }
+  };
   std::vector<std::uint8_t> pending;
   std::size_t pending_offset = 0U;
   bool write_shutdown = false;
 
   for (;;) {
     (void)data.pump_for(20ms);
+    check_output();
     if (stream->failed()) {
       throw std::runtime_error("Tailcat TCP stream failed: " + stream->error());
     }
 
-    const auto received = stream->read_available();
-    if (!received.empty()) write_stdout_all(received);
+    output.write(stream->read_available(output.room()));
 
     if (pending_offset == pending.size()) {
-      pending.clear();
+      if (const auto error = input.error(); !error.empty()) {
+        throw std::runtime_error(error);
+      }
+      pending = input.take();
       pending_offset = 0U;
-      std::lock_guard<std::mutex> lock(input->mutex);
-      if (!input->error.empty()) throw std::runtime_error(input->error);
-      if (!input->chunks.empty()) {
-        pending = std::move(input->chunks.front());
-        input->chunks.pop_front();
-      } else if (input->done && !write_shutdown) {
+      if (pending.empty() && input.finished() && !write_shutdown) {
         stream->shutdown_write();
         write_shutdown = true;
       }
@@ -188,11 +166,16 @@ int run_client(std::string_view address_argument,
       pending_offset += stream->write(remaining);
     }
 
-    if (stream->eof()) {
+    if (stream->eof() && stream->buffered() == 0U) {
       stream->close();
       const auto drain_deadline = std::chrono::steady_clock::now() + 250ms;
       while (std::chrono::steady_clock::now() < drain_deadline) {
         (void)data.pump_for(10ms);
+      }
+      while (!output.drained()) {
+        check_output();
+        (void)input.take();  // Nobody is left to receive it.
+        std::this_thread::sleep_for(10ms);
       }
       return 0;
     }

@@ -7,6 +7,7 @@
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/host_relay.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
 #include "tailcat/saved_key.hpp"
@@ -99,37 +100,6 @@ void socks_reply(const std::shared_ptr<HostTcpStream>& stream, std::uint8_t code
   stream->write_all(reply);
 }
 
-struct HostReadState {
-  std::mutex mutex;
-  std::deque<std::vector<std::uint8_t>> chunks;
-  bool eof = false;
-  std::string error;
-};
-
-std::shared_ptr<HostReadState> start_host_reader(
-    const std::shared_ptr<HostTcpStream>& host) {
-  auto state = std::make_shared<HostReadState>();
-  std::thread([host, state] {
-    try {
-      for (;;) {
-        auto chunk = host->read_some();
-        if (chunk.empty()) {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          state->eof = true;
-          break;
-        }
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->chunks.push_back(std::move(chunk));
-      }
-    } catch (const std::exception& e) {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->error = e.what();
-      state->eof = true;
-    }
-  }).detach();
-  return state;
-}
-
 class SocksProxy {
  public:
   SocksProxy(TailcatClientDataPlane& data, std::string bind_host,
@@ -170,6 +140,7 @@ class SocksProxy {
     }
     listener_->close();
     for (auto& connection : connections_) {
+      connection.relay.reset();
       connection.host->close();
       connection.tunnel->close();
     }
@@ -210,12 +181,7 @@ class SocksProxy {
   struct Connection {
     std::shared_ptr<HostTcpStream> host;
     std::shared_ptr<LwipTcpStream> tunnel;
-    std::shared_ptr<HostReadState> host_read;
-    std::vector<std::uint8_t> pending_to_tunnel;
-    std::size_t pending_offset = 0U;
-    bool replied = false;
-    bool tunnel_write_shutdown = false;
-    bool host_write_shutdown = false;
+    std::unique_ptr<HostRelay> relay;  // Set once the client has its reply.
     bool finished = false;
   };
 
@@ -323,7 +289,7 @@ class SocksProxy {
       ready.pop_front();
       try {
         auto tunnel = data_.dial(item.port);
-        connections_.push_back(Connection{std::move(item.host), std::move(tunnel)});
+        connections_.push_back(Connection{item.host, std::move(tunnel), nullptr});
       } catch (...) {
         try {
           socks_reply(item.host, 0x01U);
@@ -334,82 +300,27 @@ class SocksProxy {
     }
   }
 
-  void take_host_chunk(Connection& connection) {
-    if (!connection.host_read ||
-        connection.pending_offset != connection.pending_to_tunnel.size()) {
-      return;
-    }
-    connection.pending_to_tunnel.clear();
-    connection.pending_offset = 0U;
-    bool eof = false;
-    std::string error;
-    {
-      std::lock_guard<std::mutex> lock(connection.host_read->mutex);
-      if (!connection.host_read->chunks.empty()) {
-        connection.pending_to_tunnel =
-            std::move(connection.host_read->chunks.front());
-        connection.host_read->chunks.pop_front();
-      }
-      eof = connection.host_read->eof;
-      error = connection.host_read->error;
-    }
-    if (!error.empty()) {
-      connection.finished = true;
-      return;
-    }
-    if (connection.pending_to_tunnel.empty() && eof &&
-        !connection.tunnel_write_shutdown) {
-      connection.tunnel->shutdown_write();
-      connection.tunnel_write_shutdown = true;
-    }
-  }
-
   void service(Connection& connection) {
-    if (connection.finished) return;
+    if (connection.relay) {
+      connection.relay->pump();
+      connection.finished = connection.relay->finished();
+      return;
+    }
     try {
       if (connection.tunnel->failed()) {
-        if (!connection.replied) socks_reply(connection.host, 0x05U);
         connection.finished = true;
+        socks_reply(connection.host, 0x05U);
       } else if (connection.tunnel->connected()) {
-        if (!connection.replied) {
-          socks_reply(connection.host, 0x00U);
-          connection.replied = true;
-          connection.host_read = start_host_reader(connection.host);
-        }
-
-        const auto received = connection.tunnel->read_available();
-        if (!received.empty()) connection.host->write_all(received);
-        take_host_chunk(connection);
-        if (!connection.finished &&
-            connection.pending_offset < connection.pending_to_tunnel.size()) {
-          const std::span<const std::uint8_t> remaining(
-              connection.pending_to_tunnel.data() + connection.pending_offset,
-              connection.pending_to_tunnel.size() - connection.pending_offset);
-          connection.pending_offset += connection.tunnel->write(remaining);
-        }
-        if (connection.tunnel->eof() && !connection.host_write_shutdown) {
-          connection.host->shutdown_write();
-          connection.host_write_shutdown = true;
-        }
-      }
-
-      if (connection.replied && connection.host_read) {
-        bool host_eof = false;
-        bool no_chunks = false;
-        {
-          std::lock_guard<std::mutex> lock(connection.host_read->mutex);
-          host_eof = connection.host_read->eof;
-          no_chunks = connection.host_read->chunks.empty();
-        }
-        if (connection.tunnel->eof() && host_eof && no_chunks &&
-            connection.pending_offset == connection.pending_to_tunnel.size()) {
-          connection.finished = true;
-        }
+        socks_reply(connection.host, 0x00U);
+        connection.relay =
+            std::make_unique<HostRelay>(connection.host, connection.tunnel);
+        connection.relay->pump();
+        connection.finished = connection.relay->finished();
+        return;
       }
     } catch (...) {
       connection.finished = true;
     }
-
     if (connection.finished) {
       connection.tunnel->close();
       connection.host->close();
