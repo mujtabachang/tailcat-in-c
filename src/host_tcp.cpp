@@ -4,6 +4,7 @@
 #include "tailcat/host_tcp.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -23,8 +24,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -52,9 +55,23 @@ using SocketLength = socklen_t;
 
 int last_socket_error() noexcept { return errno; }
 bool interrupted(int error) noexcept { return error == EINTR; }
+bool would_block(int error) noexcept {
+  return error == EAGAIN || error == EWOULDBLOCK;
+}
+void wait_ready(NativeSocket socket, short events) noexcept {
+  pollfd item{socket, events, 0};
+  (void)::poll(&item, 1, -1);  // The caller retries, and so sees any error.
+}
 void close_socket(NativeSocket socket) noexcept {
   if (socket != kInvalidSocket) (void)::close(socket);
 }
+// Report a closed connection as an error. By default Linux ends the process
+// with SIGPIPE. macOS has SO_NOSIGPIPE for this instead.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 std::string socket_error(std::string_view operation, int error) {
   return std::string(operation) + " failed: " + std::strerror(error);
 }
@@ -176,9 +193,25 @@ NativeSocket listen_socket(const std::string& host, std::uint16_t port) {
 }  // namespace
 
 struct HostTcpStream::Impl {
-  explicit Impl(NativeSocket native) : socket(native) {}
+  explicit Impl(NativeSocket native) : socket(native) {
+#ifndef _WIN32
+    // Blocking calls wait in poll() instead, because macOS ignores MSG_DONTWAIT
+    // when sending.
+    const int status = fcntl(socket, F_GETFL, 0);
+    if (status < 0 || fcntl(socket, F_SETFL, status | O_NONBLOCK) < 0) {
+      const int error = last_socket_error();
+      close_socket(socket);
+      throw std::runtime_error(socket_error("fcntl", error));
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    const int on = 1;
+    (void)setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+  }
   ~Impl() { close_socket(socket); }
   NativeSocket socket = kInvalidSocket;
+  std::atomic<bool> closed{false};
 };
 
 HostTcpStream::HostTcpStream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -209,6 +242,12 @@ std::vector<std::uint8_t> HostTcpStream::read_some(std::size_t max_bytes) {
 #endif
       const int error = last_socket_error();
       if (interrupted(error)) continue;
+#ifndef _WIN32
+      if (would_block(error)) {
+        wait_ready(impl_->socket, POLLIN);
+        continue;
+      }
+#endif
       throw std::runtime_error(socket_error("recv", error));
     }
     if (received == 0) return {};
@@ -229,16 +268,54 @@ void HostTcpStream::write_all(std::span<const std::uint8_t> data) {
                             static_cast<int>(amount), 0);
     if (sent == SOCKET_ERROR) {
 #else
-    const auto sent = ::send(impl_->socket, data.data() + offset, amount, 0);
+    const auto sent = ::send(impl_->socket, data.data() + offset, amount, kSendFlags);
     if (sent < 0) {
 #endif
       const int error = last_socket_error();
       if (interrupted(error)) continue;
+#ifndef _WIN32
+      if (would_block(error)) {
+        wait_ready(impl_->socket, POLLOUT);
+        continue;
+      }
+#endif
       throw std::runtime_error(socket_error("send", error));
     }
     if (sent == 0) throw std::runtime_error("send returned zero bytes");
     offset += static_cast<std::size_t>(sent);
   }
+}
+
+std::size_t HostTcpStream::write_some(std::span<const std::uint8_t> data) {
+  if (!open()) throw std::runtime_error("write to closed host TCP socket");
+  if (data.empty()) return 0U;
+#ifdef _WIN32
+  // Winsock has no per-call nonblocking flag, and reads on this socket must stay
+  // blocking. A writable socket takes a small send without waiting.
+  fd_set writable;
+  FD_ZERO(&writable);
+  FD_SET(impl_->socket, &writable);
+  timeval immediately{};
+  const int ready = ::select(0, nullptr, &writable, nullptr, &immediately);
+  if (ready == 0) return 0U;
+  if (ready == SOCKET_ERROR) {
+    throw std::runtime_error(socket_error("select", last_socket_error()));
+  }
+  const auto amount = std::min<std::size_t>(data.size(), 16U * 1024U);
+  const int sent = ::send(impl_->socket, reinterpret_cast<const char*>(data.data()),
+                          static_cast<int>(amount), 0);
+#else
+  const auto sent = ::send(impl_->socket, data.data(), data.size(), kSendFlags);
+#endif
+  if (sent >= 0) return static_cast<std::size_t>(sent);
+  const int error = last_socket_error();
+#ifdef _WIN32
+  const bool full = error == WSAEWOULDBLOCK;
+#else
+  const bool full = would_block(error);
+#endif
+  if (full || interrupted(error)) return 0U;
+  throw std::runtime_error(socket_error("send", error));
 }
 
 void HostTcpStream::shutdown_write() {
@@ -254,14 +331,19 @@ void HostTcpStream::shutdown_write() {
 }
 
 void HostTcpStream::close() noexcept {
-  if (!impl_ || impl_->socket == kInvalidSocket) return;
+  if (!impl_ || impl_->closed.exchange(true)) return;
+#ifdef _WIN32
   close_socket(impl_->socket);
   impl_->socket = kInvalidSocket;
+#else
+  // Ends the connection and wakes a thread blocked on it. The descriptor stays
+  // allocated until the last owner is gone: closing it under a thread in poll()
+  // can lose the wakeup on macOS, and lets another socket reuse its number.
+  (void)::shutdown(impl_->socket, SHUT_RDWR);
+#endif
 }
 
-bool HostTcpStream::open() const noexcept {
-  return impl_ && impl_->socket != kInvalidSocket;
-}
+bool HostTcpStream::open() const noexcept { return impl_ && !impl_->closed; }
 
 struct HostTcpListener::Impl {
   explicit Impl(NativeSocket native) : socket(native), bound_port(socket_port(native)) {}
