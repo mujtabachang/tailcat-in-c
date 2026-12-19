@@ -139,11 +139,21 @@ struct TailcatServerDataPlane::Impl {
     if (it == peers_by_ip.end()) return;
     auto* peer = it->second;
     if (!peer->wireguard.session_established()) return;
-    if (const auto handshake = peer->wireguard.renewal_handshake()) {
-      transport.send_packet(peer->node_public, *handshake);
+    send_all(*peer, peer->wireguard.send_ip_packet(packet));
+  }
+
+  void send_all(const Peer& peer,
+                const std::vector<std::vector<std::uint8_t>>& datagrams) {
+    for (const auto& datagram : datagrams) {
+      transport.send_packet(peer.node_public, datagram);
     }
-    if (const auto encrypted = peer->wireguard.encrypt_ip_packet(packet)) {
-      transport.send_packet(peer->node_public, *encrypted);
+  }
+
+  // Run the timers of the lwIP stack and of every WireGuard session.
+  void poll() {
+    stack.poll();
+    for (const auto& [node, peer] : peers) {
+      send_all(*peer, peer->wireguard.poll());
     }
   }
 
@@ -194,6 +204,7 @@ struct TailcatServerDataPlane::Impl {
     if (!result.outbound.empty()) {
       transport.send_packet(source, result.outbound);
     }
+    send_all(*peer, peer->wireguard.poll());
     if (result.plaintext_ip) {
       stack.input_ip(*result.plaintext_ip);
     }
@@ -222,11 +233,11 @@ bool TailcatServerDataPlane::pump_for(std::chrono::milliseconds timeout) {
   if (timeout.count() < 0) throw std::invalid_argument("negative Tailcat pump timeout");
   auto frame = impl_->transport.receive_for(timeout);
   if (!frame) {
-    impl_->stack.poll();
+    impl_->poll();
     return false;
   }
   const bool handled = impl_->handle_frame(std::move(*frame));
-  impl_->stack.poll();
+  impl_->poll();
   return handled;
 }
 

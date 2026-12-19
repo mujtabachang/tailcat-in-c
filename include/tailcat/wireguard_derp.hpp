@@ -27,18 +27,21 @@ class WireGuardDerpPeer {
   void connect(std::chrono::milliseconds timeout = std::chrono::seconds(10));
 
   // Process DERP control frames and WireGuard datagrams for up to timeout.
-  // Returns one decrypted inner IP packet when available.
+  // Returns one decrypted inner IP packet when available. Call it regularly: it
+  // also retries lost handshakes.
   std::optional<std::vector<std::uint8_t>> pump_for(
       std::chrono::milliseconds timeout);
 
   // Encrypt and transmit one complete IPv4/IPv6 packet to the peer over DERP,
-  // renewing the session key when due. The packet is dropped if the key expired.
+  // renewing the session key when due. If the key expired, the packet waits for
+  // the new one.
   void send_ip_packet(std::span<const std::uint8_t> packet);
 
   bool session_established() const noexcept;
   const Key32& peer_public_key() const noexcept;
 
  private:
+  void send_all(const std::vector<std::vector<std::uint8_t>>& datagrams);
   bool receive_one_for(std::chrono::milliseconds timeout,
                        std::optional<std::vector<std::uint8_t>>& plaintext);
 
