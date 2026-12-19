@@ -31,7 +31,8 @@ class WireGuardDerpPeer {
   std::optional<std::vector<std::uint8_t>> pump_for(
       std::chrono::milliseconds timeout);
 
-  // Encrypt and transmit one complete IPv4/IPv6 packet to the peer over DERP.
+  // Encrypt and transmit one complete IPv4/IPv6 packet to the peer over DERP,
+  // renewing the session key when due. The packet is dropped if the key expired.
   void send_ip_packet(std::span<const std::uint8_t> packet);
 
   bool session_established() const noexcept;

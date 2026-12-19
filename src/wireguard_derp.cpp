@@ -121,7 +121,12 @@ void WireGuardDerpPeer::send_ip_packet(std::span<const std::uint8_t> packet) {
   if (!wireguard_.session_established()) {
     throw std::runtime_error("WireGuard session is not established");
   }
-  transport_.send_packet(peer_public_, wireguard_.encrypt_ip_packet(packet));
+  if (const auto handshake = wireguard_.renewal_handshake()) {
+    transport_.send_packet(peer_public_, *handshake);
+  }
+  if (const auto encrypted = wireguard_.encrypt_ip_packet(packet)) {
+    transport_.send_packet(peer_public_, *encrypted);
+  }
 }
 
 bool WireGuardDerpPeer::session_established() const noexcept {

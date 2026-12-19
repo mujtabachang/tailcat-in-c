@@ -139,8 +139,12 @@ struct TailcatServerDataPlane::Impl {
     if (it == peers_by_ip.end()) return;
     auto* peer = it->second;
     if (!peer->wireguard.session_established()) return;
-    transport.send_packet(peer->node_public,
-                          peer->wireguard.encrypt_ip_packet(packet));
+    if (const auto handshake = peer->wireguard.renewal_handshake()) {
+      transport.send_packet(peer->node_public, *handshake);
+    }
+    if (const auto encrypted = peer->wireguard.encrypt_ip_packet(packet)) {
+      transport.send_packet(peer->node_public, *encrypted);
+    }
   }
 
   bool handle_frame(DerpFrame frame) {
