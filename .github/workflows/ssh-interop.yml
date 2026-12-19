@@ -136,7 +136,7 @@ jobs:
             sleep 1
           done
           exit 1
-      - name: Run remote command over embedded SSH
+      - name: Run a remote command and copy files over embedded SSH
         shell: bash
         run: |
           set -euo pipefail
@@ -144,6 +144,12 @@ jobs:
           echo "::add-mask::$addr"
           output=$(timeout 120s ./cpp-tailcat ssh "$addr" "printf 'ssh-client-output'")
           test "$output" = "ssh-client-output"
+          mkdir -p copy/sub
+          head -c 200000 /dev/urandom > copy/sub/payload.bin
+          timeout 120s ./cpp-tailcat cp -r copy "$addr:tailcat-copy"
+          test "$(timeout 120s ./cpp-tailcat ls "$addr:tailcat-copy/sub")" = "payload.bin"
+          timeout 120s ./cpp-tailcat cp "$addr:tailcat-copy/sub/payload.bin" fetched.bin
+          cmp copy/sub/payload.bin fetched.bin
           printf 'ok\n' > ssh-client-complete.txt
       - name: Publish SSH client completion
         uses: actions/upload-artifact@v4

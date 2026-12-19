@@ -14,8 +14,9 @@ namespace tailcat {
 int run_ssh_command(const std::vector<std::string>& args, bool verbose,
                     std::string_view key_name = {});
 
-// Runs the system scp client with Tailcat itself as ProxyCommand. Exactly one
-// remote operand must name a tc... address.
+// Runs the system scp client with Tailcat itself as ProxyCommand. At least
+// one operand must be remote, and all remote ones must name the same tc...
+// address.
 int run_scp_command(const std::vector<std::string>& args, bool verbose,
                     std::string_view key_name = {});
 
