@@ -18,6 +18,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build dependencies as static libraries" FORCE)
 
 option(TAILCAT_BUILD_TESTS "Build tailcat tests" ON)
+option(TAILCAT_PORTABLE "Link OpenSSL and the C++ runtime statically, for release downloads" OFF)
+if(TAILCAT_PORTABLE)
+  set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
 
 include(FetchContent)
 find_package(Threads REQUIRED)
@@ -63,6 +67,11 @@ add_library(tailcat_wireguard STATIC
   ${tailcat_wireguard_src_SOURCE_DIR}/src/crypto/refc/x25519.c
   src/wireguard_crypto_port.c
   src/wireguard_platform.cpp)
+# OpenSSL has internal functions with the same names. Keep the two apart when
+# both are linked statically.
+foreach(function IN ITEMS poly1305_init poly1305_blocks poly1305_update poly1305_finish poly1305_emit)
+  target_compile_definitions(tailcat_wireguard PRIVATE ${function}=tailcat_wg_${function})
+endforeach()
 set_target_properties(tailcat_wireguard PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(tailcat_wireguard PRIVATE c_std_11 cxx_std_20)
 target_include_directories(tailcat_wireguard PUBLIC
@@ -223,6 +232,8 @@ add_executable(tailcat src/main.cpp)
 target_link_libraries(tailcat PRIVATE tailcat_core)
 if(MINGW)
   target_link_options(tailcat PRIVATE -static -static-libgcc -static-libstdc++)
+elseif(TAILCAT_PORTABLE AND NOT APPLE)
+  target_link_options(tailcat PRIVATE -static-libgcc -static-libstdc++)
 endif()
 install(TARGETS tailcat RUNTIME DESTINATION bin)
 

@@ -11,6 +11,8 @@ GitHub Releases provide prebuilt archives for:
 - Windows x86_64
 - `SHA256SUMS` for integrity verification
 
+The Linux download needs glibc 2.39 or later (Ubuntu 24.04, Debian 13). The macOS download needs macOS 15 or later. Neither needs OpenSSL to be installed.
+
 Prerelease versions are used while upstream feature parity is still incomplete.
 
 ## Build requirements
