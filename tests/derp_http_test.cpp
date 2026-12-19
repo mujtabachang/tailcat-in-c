@@ -1,6 +1,8 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "fake_relay.hpp"
+
 #include "tailcat/crypto.hpp"
 #include "tailcat/derp.hpp"
 #include "tailcat/derp_http.hpp"
@@ -21,13 +23,12 @@
 
 namespace {
 
+using tailcat::test::RelayConnection;
+using tailcat::test::require;
+
 constexpr std::size_t kPacketSize = 1300U;
 constexpr std::size_t kRelayPackets = 2400U;   // About 3 MB toward the client.
 constexpr std::size_t kClientPackets = 6400U;  // About 8 MB toward the relay.
-
-void require(bool condition, const std::string& message) {
-  if (!condition) throw std::runtime_error(message);
-}
 
 std::vector<std::uint8_t> packet(std::size_t index) {
   std::vector<std::uint8_t> out(kPacketSize, static_cast<std::uint8_t>(index & 0xffU));
@@ -35,63 +36,13 @@ std::vector<std::uint8_t> packet(std::size_t index) {
   return out;
 }
 
-class RelayConnection {
- public:
-  explicit RelayConnection(tailcat::HostTcpStream& stream) : stream_(stream) {}
-
-  std::vector<std::uint8_t> take(std::size_t size) {
-    while (buffer_.size() - offset_ < size) {
-      if (offset_ > 1024U * 1024U) {
-        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset_));
-        offset_ = 0U;
-      }
-      const auto chunk = stream_.read_some(64U * 1024U);
-      require(!chunk.empty(), "client closed the relay connection early");
-      buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());
-    }
-    const auto begin = buffer_.begin() + static_cast<std::ptrdiff_t>(offset_);
-    offset_ += size;
-    return {begin, begin + static_cast<std::ptrdiff_t>(size)};
-  }
-
-  tailcat::DerpFrame frame() {
-    auto bytes = take(5U);
-    const auto length = (static_cast<std::size_t>(bytes[1]) << 24U) |
-                        (static_cast<std::size_t>(bytes[2]) << 16U) |
-                        (static_cast<std::size_t>(bytes[3]) << 8U) |
-                        static_cast<std::size_t>(bytes[4]);
-    return {static_cast<tailcat::DerpFrameType>(bytes[0]), take(length)};
-  }
-
-  void send(tailcat::DerpFrameType type, const std::vector<std::uint8_t>& payload) {
-    stream_.write_all(tailcat::encode_derp_frame(type, payload));
-  }
-
- private:
-  tailcat::HostTcpStream& stream_;
-  std::vector<std::uint8_t> buffer_;
-  std::size_t offset_ = 0U;
-};
-
 // A relay that pushes a large burst before it reads anything. The client must
 // keep reading while its own sends are blocked, or both sides wait forever.
 void run_relay(tailcat::HostTcpListener& listener, const tailcat::NodeKeyPair& relay_key,
                const tailcat::Key32& client_key) {
   auto stream = listener.accept();
   RelayConnection relay(*stream);
-  std::string request;
-  while (request.find("\r\n\r\n") == std::string::npos) {
-    request.push_back(static_cast<char>(relay.take(1U)[0]));
-  }
-  const std::string magic = "DERP\xf0\x9f\x94\x91";
-  std::vector<std::uint8_t> greeting(magic.begin(), magic.end());
-  greeting.insert(greeting.end(), relay_key.public_key.begin(), relay_key.public_key.end());
-  relay.send(tailcat::DerpFrameType::ServerKey, greeting);
-  require(relay.frame().type == tailcat::DerpFrameType::ClientInfo, "expected ClientInfo");
-  const std::string info = "{\"version\":2}";
-  relay.send(tailcat::DerpFrameType::ServerInfo,
-             tailcat::nacl_box_seal(relay_key.private_key, client_key,
-                                    std::vector<std::uint8_t>(info.begin(), info.end())));
+  relay.handshake(relay_key, client_key);
 
   for (std::size_t i = 0; i < kRelayPackets; ++i) {
     relay.send(tailcat::DerpFrameType::RecvPacket,

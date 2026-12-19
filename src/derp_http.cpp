@@ -49,9 +49,11 @@ struct DerpHttpClient::Impl {
   bool is_connected = false;
   std::vector<std::uint8_t> receive_buffer;
   std::size_t receive_offset = 0U;  // Start of the first frame not yet taken.
+  DerpTimeouts timeouts;
+  Clock::time_point last_received{};
 
-  Impl(DerpNode n, NodeKeyPair i, std::string app)
-      : node(std::move(n)), identity(std::move(i)), app_name(std::move(app)) {}
+  Impl(DerpNode n, NodeKeyPair i, std::string app, DerpTimeouts t)
+      : node(std::move(n)), identity(std::move(i)), app_name(std::move(app)), timeouts(t) {}
 
   ~Impl() { close(); }
 
@@ -125,11 +127,18 @@ struct DerpHttpClient::Impl {
     std::array<std::uint8_t, 16U * 1024U> temp;
     std::size_t n = 0;
     const auto rc = curl_easy_recv(curl, temp.data(), temp.size(), &n);
-    if (rc == CURLE_AGAIN) return false;
+    if (rc == CURLE_AGAIN) {
+      // A network that goes away closes nothing. Only the silence shows it.
+      if (Clock::now() - last_received >= timeouts.silence) {
+        throw std::runtime_error("DERP relay stopped responding");
+      }
+      return false;
+    }
     if (rc != CURLE_OK) {
       throw std::runtime_error("DERP TLS receive failed: " + curl_error(rc));
     }
     if (n == 0U) throw std::runtime_error("DERP TLS connection closed while reading");
+    last_received = Clock::now();
     // Drop consumed frames once they are at least half of the buffer, so that
     // taking many small frames from a large backlog stays linear.
     if (receive_offset >= buffered()) {
@@ -153,6 +162,9 @@ struct DerpHttpClient::Impl {
       if (rc == CURLE_AGAIN) {
         const bool can_read = buffered() < max_backlog;
         if (can_read && receive_available()) continue;
+        if (Clock::now() - last_received >= timeouts.silence) {
+          throw std::runtime_error("DERP relay stopped accepting data");
+        }
         wait_for_socket(can_read, true, std::chrono::milliseconds(20));
         continue;
       }
@@ -223,6 +235,12 @@ struct DerpHttpClient::Impl {
     }
   }
 
+  DerpFrame read_handshake_frame() {
+    auto frame = read_frame_for(timeouts.handshake);
+    if (!frame) throw std::runtime_error("timed out waiting for the DERP handshake");
+    return std::move(*frame);
+  }
+
   void write_frame(DerpFrameType type, const std::vector<std::uint8_t>& payload) {
     send_all(encode_derp_frame(type, payload));
   }
@@ -248,13 +266,14 @@ struct DerpHttpClient::Impl {
 
       const auto rc = curl_easy_perform(curl);
       if (rc != CURLE_OK) throw std::runtime_error("DERP TLS connect failed: " + curl_error(rc));
+      last_received = Clock::now();
 
       std::string request = "GET /derp HTTP/1.1\r\nHost: " + authority() +
                             "\r\nConnection: Upgrade\r\nUpgrade: DERP\r\nDerp-Fast-Start: 1\r\n"
                             "User-Agent: tailcat-cpp\r\n\r\n";
       send_text(request);
 
-      const auto greeting = read_frame();
+      const auto greeting = read_handshake_frame();
       if (greeting.type != DerpFrameType::ServerKey) {
         throw std::runtime_error("DERP server did not send ServerKey first");
       }
@@ -262,7 +281,7 @@ struct DerpHttpClient::Impl {
 
       write_frame(DerpFrameType::ClientInfo,
                   make_derp_client_info(identity, server_public, app_name, true));
-      const auto info = read_frame();
+      const auto info = read_handshake_frame();
       if (info.type != DerpFrameType::ServerInfo) {
         throw std::runtime_error("DERP server did not send ServerInfo after ClientInfo");
       }
@@ -275,8 +294,10 @@ struct DerpHttpClient::Impl {
   }
 };
 
-DerpHttpClient::DerpHttpClient(DerpNode node, NodeKeyPair identity, std::string app_name)
-    : impl_(std::make_unique<Impl>(std::move(node), std::move(identity), std::move(app_name))) {}
+DerpHttpClient::DerpHttpClient(DerpNode node, NodeKeyPair identity, std::string app_name,
+                               DerpTimeouts timeouts)
+    : impl_(std::make_unique<Impl>(std::move(node), std::move(identity), std::move(app_name),
+                                   timeouts)) {}
 
 DerpHttpClient::~DerpHttpClient() = default;
 DerpHttpClient::DerpHttpClient(DerpHttpClient&&) noexcept = default;
