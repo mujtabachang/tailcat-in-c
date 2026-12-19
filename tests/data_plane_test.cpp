@@ -16,8 +16,13 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+namespace tailcat {
+void advance_wireguard_clock_for_testing(std::uint32_t millis);
+}
 
 namespace {
 
@@ -69,6 +74,27 @@ std::vector<std::uint8_t> ipv6_packet(const tailcat::Ip6Address& source,
     packet[8U + i] = source[i];
     packet[24U + i] = destination[i];
   }
+  return packet;
+}
+
+// Turns a bare IPv6 header into a TCP SYN for the given port.
+std::vector<std::uint8_t> tcp_syn(std::vector<std::uint8_t> packet, std::uint8_t port) {
+  packet[5] = 20U;
+  packet[6] = 6U;
+  packet.resize(60U, 0U);
+  packet[40] = 0xc0U;  // Source port 49152.
+  packet[43] = port;
+  packet[47] = 1U;     // Sequence number.
+  packet[52] = 0x50U;  // Header length.
+  packet[53] = 0x02U;  // SYN.
+  packet[54] = 0x20U;  // Window.
+  std::uint32_t sum = 20U + 6U;
+  for (std::size_t i = 8U; i < packet.size(); i += 2U) {
+    sum += (static_cast<std::uint32_t>(packet[i]) << 8U) | packet[i + 1U];
+  }
+  while (sum > 0xffffU) sum = (sum & 0xffffU) + (sum >> 16U);
+  packet[56] = static_cast<std::uint8_t>(~sum >> 8U);
+  packet[57] = static_cast<std::uint8_t>(~sum);
   return packet;
 }
 
@@ -133,8 +159,29 @@ int main() try {
       tailcat::tailcat_ip_for_node(client_identity.public_key),
       tailcat::tailcat_ip_for_node(server_identity.public_key));
   derp.inject(client_identity.public_key,
-              client_wireguard.encrypt_ip_packet(plaintext));
+              client_wireguard.encrypt_ip_packet(plaintext).value());
   require(server.pump_for(1ms), "server did not consume WireGuard transport packet");
+
+  std::cerr << "stage: server sends after the key expired\n";
+  derp.inject(client_identity.public_key,
+              client_wireguard.encrypt_ip_packet(tcp_syn(plaintext, 1U)).value());
+  derp.sent.clear();
+  require(server.pump_for(1ms), "server did not consume the SYN");
+  require(!derp.sent.empty(), "server did not answer the SYN");
+  tailcat::advance_wireguard_clock_for_testing(181'000U);
+  derp.sent.clear();
+  // lwIP retransmits the unanswered SYN-ACK, which needs a new key.
+  const auto give_up = std::chrono::steady_clock::now() + 15s;
+  while (derp.sent.empty() && std::chrono::steady_clock::now() < give_up) {
+    (void)server.pump_for(1ms);
+    std::this_thread::sleep_for(10ms);
+  }
+  require(derp.sent.size() == 1U && derp.sent.back().second.size() == 148U,
+          "server did not start a new handshake");
+  const auto renewed = client_wireguard.handle_packet(derp.sent.back().second);
+  require(renewed.session_established, "client rejected the server's handshake");
+  derp.inject(client_identity.public_key, renewed.outbound);
+  require(server.pump_for(1ms), "server did not consume the handshake response");
 
   std::cerr << "stage: teardown\n";
   listener->close();

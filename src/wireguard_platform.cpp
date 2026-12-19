@@ -6,9 +6,18 @@ extern "C" {
 
 #include <sodium.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+
+namespace {
+std::atomic<uint32_t> test_clock_offset{0};
+}
+
+namespace tailcat {
+void advance_wireguard_clock_for_testing(uint32_t millis) { test_clock_offset += millis; }
+}  // namespace tailcat
 
 extern "C" uint32_t wireguard_sys_now() {
   using Clock = std::chrono::steady_clock;
@@ -18,7 +27,7 @@ extern "C" uint32_t wireguard_sys_now() {
   // Returning a one-based monotonic tick avoids a freshly received packet in
   // the first millisecond being mistaken for an unused responder keypair.
   const auto one_based = static_cast<uint64_t>(millis >= 0 ? millis : 0) + 1ULL;
-  auto value = static_cast<uint32_t>(one_based & 0xffffffffULL);
+  auto value = static_cast<uint32_t>((one_based + test_clock_offset.load()) & 0xffffffffULL);
   if (value == 0U) value = 1U;
   return value;
 }
