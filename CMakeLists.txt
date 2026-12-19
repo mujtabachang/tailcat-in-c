@@ -275,6 +275,10 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_wireguard_derp_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_wireguard_derp COMMAND tailcat_wireguard_derp_tests)
 
+    add_executable(tailcat_wireguard_rekey_tests tests/wireguard_rekey_test.cpp)
+    target_link_libraries(tailcat_wireguard_rekey_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_wireguard_rekey COMMAND tailcat_wireguard_rekey_tests)
+
     add_executable(tailcat_data_plane_tests tests/data_plane_test.cpp)
     target_link_libraries(tailcat_data_plane_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_data_plane COMMAND tailcat_data_plane_tests)
@@ -309,6 +313,7 @@ if(TAILCAT_BUILD_TESTS)
       tailcat_lwip_udp_tests tailcat_derp_tests tailcat_derp_http_tests
       tailcat_rendezvous_tests
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
+      tailcat_wireguard_rekey_tests
       tailcat_data_plane_tests tailcat_host_tcp_tests tailcat_ssh_command_tests
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
       tailcat_socks_command_tests tailcat_sftp_server_tests)
