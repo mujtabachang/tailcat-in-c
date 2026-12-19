@@ -65,6 +65,13 @@ void wait_ready(NativeSocket socket, short events) noexcept {
 void close_socket(NativeSocket socket) noexcept {
   if (socket != kInvalidSocket) (void)::close(socket);
 }
+// Report a closed connection as an error. By default Linux ends the process
+// with SIGPIPE. macOS has SO_NOSIGPIPE for this instead.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 std::string socket_error(std::string_view operation, int error) {
   return std::string(operation) + " failed: " + std::strerror(error);
 }
@@ -261,7 +268,7 @@ void HostTcpStream::write_all(std::span<const std::uint8_t> data) {
                             static_cast<int>(amount), 0);
     if (sent == SOCKET_ERROR) {
 #else
-    const auto sent = ::send(impl_->socket, data.data() + offset, amount, 0);
+    const auto sent = ::send(impl_->socket, data.data() + offset, amount, kSendFlags);
     if (sent < 0) {
 #endif
       const int error = last_socket_error();
@@ -298,12 +305,7 @@ std::size_t HostTcpStream::write_some(std::span<const std::uint8_t> data) {
   const int sent = ::send(impl_->socket, reinterpret_cast<const char*>(data.data()),
                           static_cast<int>(amount), 0);
 #else
-#ifdef MSG_NOSIGNAL
-  constexpr int flags = MSG_NOSIGNAL;
-#else
-  constexpr int flags = 0;
-#endif
-  const auto sent = ::send(impl_->socket, data.data(), data.size(), flags);
+  const auto sent = ::send(impl_->socket, data.data(), data.size(), kSendFlags);
 #endif
   if (sent >= 0) return static_cast<std::size_t>(sent);
   const int error = last_socket_error();
