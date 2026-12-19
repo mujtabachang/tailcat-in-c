@@ -34,7 +34,25 @@ class WireGuardPeerEngine {
 
   std::vector<std::uint8_t> create_handshake_initiation();
   WireGuardPacketResult handle_packet(std::span<const std::uint8_t> packet);
-  std::vector<std::uint8_t> encrypt_ip_packet(std::span<const std::uint8_t> packet);
+
+  // For the event loop. Both return the datagrams to transmit now, in order,
+  // including a handshake initiation when one is due.
+  //
+  // send_ip_packet() encrypts a packet. Without a usable key it holds the packet,
+  // up to a limit, until a new key has been agreed. poll() releases held packets
+  // and retries lost handshakes; call it after handle_packet() and regularly.
+  std::vector<std::vector<std::uint8_t>> send_ip_packet(
+      std::span<const std::uint8_t> packet);
+  std::vector<std::vector<std::uint8_t>> poll();
+
+  // The steps send_ip_packet() is made of, for callers that do their own holding.
+  //
+  // Call before sending each packet. Returns a handshake initiation to send when
+  // the session key is due for renewal, at most once every five seconds.
+  std::optional<std::vector<std::uint8_t>> renewal_handshake();
+  // Returns nothing while there is no usable key.
+  std::optional<std::vector<std::uint8_t>> encrypt_ip_packet(
+      std::span<const std::uint8_t> packet);
 
   bool session_established() const noexcept;
   const Key32& peer_public_key() const noexcept;

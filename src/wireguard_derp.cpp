@@ -36,6 +36,13 @@ WireGuardDerpPeer::WireGuardDerpPeer(DerpTransport& transport,
       peer_public_(peer_public),
       wireguard_(std::move(local_identity), peer_public_, std::move(preshared_key)) {}
 
+void WireGuardDerpPeer::send_all(
+    const std::vector<std::vector<std::uint8_t>>& datagrams) {
+  for (const auto& datagram : datagrams) {
+    transport_.send_packet(peer_public_, datagram);
+  }
+}
+
 bool WireGuardDerpPeer::receive_one_for(
     std::chrono::milliseconds timeout,
     std::optional<std::vector<std::uint8_t>>& plaintext) {
@@ -69,6 +76,7 @@ bool WireGuardDerpPeer::receive_one_for(
       if (!result.outbound.empty()) {
         transport_.send_packet(peer_public_, result.outbound);
       }
+      send_all(wireguard_.poll());
       if (result.plaintext_ip) plaintext = std::move(result.plaintext_ip);
       return true;
     }
@@ -107,6 +115,7 @@ void WireGuardDerpPeer::connect(std::chrono::milliseconds timeout) {
 std::optional<std::vector<std::uint8_t>> WireGuardDerpPeer::pump_for(
     std::chrono::milliseconds timeout) {
   if (timeout.count() < 0) throw std::invalid_argument("negative WireGuard pump timeout");
+  send_all(wireguard_.poll());
   const auto deadline = Clock::now() + timeout;
   for (;;) {
     const auto remaining = remaining_ms(deadline);
@@ -121,7 +130,7 @@ void WireGuardDerpPeer::send_ip_packet(std::span<const std::uint8_t> packet) {
   if (!wireguard_.session_established()) {
     throw std::runtime_error("WireGuard session is not established");
   }
-  transport_.send_packet(peer_public_, wireguard_.encrypt_ip_packet(packet));
+  send_all(wireguard_.send_ip_packet(packet));
 }
 
 bool WireGuardDerpPeer::session_established() const noexcept {

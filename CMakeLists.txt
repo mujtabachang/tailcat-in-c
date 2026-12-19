@@ -261,6 +261,10 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_derp_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_derp COMMAND tailcat_derp_tests)
 
+    add_executable(tailcat_derp_http_tests tests/derp_http_test.cpp)
+    target_link_libraries(tailcat_derp_http_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_derp_http COMMAND tailcat_derp_http_tests)
+
     add_executable(tailcat_rendezvous_tests tests/rendezvous_test.cpp)
     target_link_libraries(tailcat_rendezvous_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_rendezvous COMMAND tailcat_rendezvous_tests)
@@ -272,6 +276,10 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_wireguard_derp_tests tests/wireguard_derp_test.cpp)
     target_link_libraries(tailcat_wireguard_derp_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_wireguard_derp COMMAND tailcat_wireguard_derp_tests)
+
+    add_executable(tailcat_wireguard_rekey_tests tests/wireguard_rekey_test.cpp)
+    target_link_libraries(tailcat_wireguard_rekey_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_wireguard_rekey COMMAND tailcat_wireguard_rekey_tests)
 
     add_executable(tailcat_data_plane_tests tests/data_plane_test.cpp)
     target_link_libraries(tailcat_data_plane_tests PRIVATE tailcat_core)
@@ -313,13 +321,20 @@ if(TAILCAT_BUILD_TESTS)
     set(TAILCAT_TEST_TARGETS
       tailcat_tests tailcat_address_resolver_tests tailcat_protocol_tests
       tailcat_ip_tests tailcat_lwip_tests tailcat_lwip_tcp_tests
-      tailcat_lwip_udp_tests tailcat_derp_tests tailcat_rendezvous_tests
+      tailcat_lwip_udp_tests tailcat_derp_tests tailcat_derp_http_tests
+      tailcat_rendezvous_tests
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
+      tailcat_wireguard_rekey_tests
       tailcat_data_plane_tests tailcat_host_tcp_tests tailcat_ssh_command_tests
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
       tailcat_socks_command_tests tailcat_sftp_server_tests
       tailcat_bounded_io_tests tailcat_host_relay_tests)
     foreach(test_target IN LISTS TAILCAT_TEST_TARGETS)
+      if(MINGW)
+        # Link like the tailcat executable. Otherwise the tests load whichever
+        # MinGW runtime DLLs come first on PATH, such as Git Bash's own.
+        target_link_options(${test_target} PRIVATE -static -static-libgcc -static-libstdc++)
+      endif()
       if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)
       else()

@@ -13,6 +13,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -23,6 +24,12 @@ extern "C" {
 
 namespace tailcat {
 namespace {
+
+// Stop retrying a handshake after this long without an answer, until there is
+// more to send (REKEY_ATTEMPT_TIME in section 6.1 of the WireGuard paper).
+constexpr std::uint32_t kRekeyAttemptSeconds = 90U;
+// Packets held while a new key is agreed.
+constexpr std::size_t kMaxHeldPackets = 128U;
 
 static_assert(sizeof(message_handshake_initiation) == 148U,
               "WireGuard initiation wire layout changed");
@@ -101,6 +108,12 @@ struct WireGuardPeerEngine::Impl {
   wireguard_device device{};
   wireguard_peer* peer = nullptr;
   bool established = false;
+  // Whether this side started the connection, which decides who wins when both
+  // sides start a handshake at once.
+  bool connecting_side = false;
+  std::optional<std::uint32_t> last_handshake;  // Last initiation or response sent.
+  std::optional<std::uint32_t> renewing_since;  // Set while a new key is wanted.
+  std::deque<std::vector<std::uint8_t>> held;   // Waiting for a usable key.
 
   Impl(NodeKeyPair local_identity, Key32 peer_public,
        std::optional<Key32> preshared_key)
@@ -126,7 +139,74 @@ struct WireGuardPeerEngine::Impl {
     if (!wireguard_create_handshake_initiation(&device, peer, &message)) {
       throw std::runtime_error("failed to create WireGuard handshake initiation");
     }
+    if (!established) connecting_side = true;
+    last_handshake = wireguard_sys_now();
     return bytes_of(&message, sizeof(message));
+  }
+
+  bool handshake_recent() const {
+    return last_handshake && !wireguard_expired(*last_handshake, REKEY_TIMEOUT);
+  }
+
+  static bool usable(const wireguard_keypair& keypair) {
+    return keypair.valid && !wireguard_expired(keypair.keypair_millis, REJECT_AFTER_TIME) &&
+           keypair.sending_counter < REJECT_AFTER_MESSAGES;
+  }
+
+  // The side that made the current key renews it early, so traffic continues on
+  // the old key meanwhile. Once the key is unusable, either side may replace it.
+  bool renewal_due() const {
+    const auto& current = peer->curr_keypair;
+    return established &&
+           (!usable(current) || current.sending_counter >= REKEY_AFTER_MESSAGES ||
+            (current.initiator &&
+             wireguard_expired(current.keypair_millis, REKEY_AFTER_TIME)));
+  }
+
+  bool renewal_abandoned() const {
+    return renewing_since && wireguard_expired(*renewing_since, kRekeyAttemptSeconds);
+  }
+
+  void stop_renewing() {
+    renewing_since.reset();
+    held.clear();
+  }
+
+  void start_renewing() {
+    if (renewal_abandoned()) stop_renewing();
+    if (!renewing_since) renewing_since = wireguard_sys_now();
+  }
+
+  // The next initiation of the renewal in progress, if it is time for one.
+  std::optional<std::vector<std::uint8_t>> next_initiation() {
+    if (renewal_abandoned()) stop_renewing();
+    if (!renewing_since || handshake_recent()) return std::nullopt;
+    return initiate();
+  }
+
+  std::optional<std::vector<std::uint8_t>> renew() {
+    if (!renewal_due()) return std::nullopt;
+    start_renewing();
+    return next_initiation();
+  }
+
+  std::vector<std::vector<std::uint8_t>> send(std::span<const std::uint8_t> packet) {
+    if (renewal_due()) start_renewing();
+    if (held.size() >= kMaxHeldPackets) held.pop_front();
+    held.emplace_back(packet.begin(), packet.end());
+    return poll();
+  }
+
+  std::vector<std::vector<std::uint8_t>> poll() {
+    std::vector<std::vector<std::uint8_t>> out;
+    while (!held.empty()) {
+      auto encrypted = encrypt(held.front());
+      if (!encrypted) break;
+      out.push_back(std::move(*encrypted));
+      held.pop_front();
+    }
+    if (auto initiation = next_initiation()) out.push_back(std::move(*initiation));
+    return out;
   }
 
   WireGuardPacketResult handle(std::span<const std::uint8_t> packet) {
@@ -144,6 +224,12 @@ struct WireGuardPeerEngine::Impl {
                 sizeof(message) - 2U * WIREGUARD_COOKIE_LEN, message.mac1)) {
           return result;
         }
+        // Both sides started a handshake at once, and answering would discard
+        // ours. The connecting side keeps its own and the other side answers.
+        if (connecting_side && peer->handshake.valid && peer->handshake.initiator &&
+            handshake_recent()) {
+          return result;
+        }
         auto* matched = wireguard_process_initiation_message(&device, &message);
         if (matched != peer) return result;
 
@@ -152,6 +238,7 @@ struct WireGuardPeerEngine::Impl {
           return result;
         }
         wireguard_start_session(peer, false);
+        last_handshake = wireguard_sys_now();
         established = true;
         result.outbound = bytes_of(&response, sizeof(response));
         result.session_established = true;
@@ -173,7 +260,11 @@ struct WireGuardPeerEngine::Impl {
           return result;
         }
         wireguard_start_session(peer, true);
+        renewing_since.reset();
         established = true;
+        // The responder cannot send with the new key until it has received a
+        // packet that uses it, so confirm it now with a keepalive.
+        if (auto keepalive = encrypt({})) result.outbound = std::move(*keepalive);
         result.session_established = true;
         return result;
       }
@@ -214,12 +305,21 @@ struct WireGuardPeerEngine::Impl {
         const auto now = wireguard_sys_now();
         keypair->last_rx = now;
         peer->last_rx = now;
+        // First use of a key this side answered for: the renewal is complete.
+        if (keypair == &peer->next_keypair) renewing_since.reset();
         keypair_update(peer, keypair);
+        // Renewal is otherwise decided when sending. Do not let the key expire on
+        // a side that created it and since then only receives.
+        if (peer->curr_keypair.initiator &&
+            wireguard_expired(peer->curr_keypair.keypair_millis,
+                              REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT)) {
+          start_renewing();
+        }
         established = true;
         result.session_established = true;
 
         const auto length = inner_ip_length(plaintext);
-        if (!length) return result;
+        if (!length || *length == 0U) return result;
         plaintext.resize(*length);
         result.plaintext_ip = std::move(plaintext);
         return result;
@@ -230,16 +330,12 @@ struct WireGuardPeerEngine::Impl {
     }
   }
 
-  std::vector<std::uint8_t> encrypt(std::span<const std::uint8_t> packet) {
+  std::optional<std::vector<std::uint8_t>> encrypt(std::span<const std::uint8_t> packet) {
     wireguard_keypair* keypair = &peer->curr_keypair;
     if (keypair->valid && !keypair->initiator && keypair->last_rx == 0U) {
       keypair = &peer->prev_keypair;
     }
-    if (!keypair->valid ||
-        wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME) ||
-        keypair->sending_counter >= REJECT_AFTER_MESSAGES) {
-      throw std::runtime_error("WireGuard session is not ready for transport data");
-    }
+    if (!usable(*keypair)) return std::nullopt;
     if (packet.size() > std::numeric_limits<std::size_t>::max() - 15U) {
       throw std::length_error("WireGuard plaintext is too large");
     }
@@ -260,10 +356,6 @@ struct WireGuardPeerEngine::Impl {
     const auto now = wireguard_sys_now();
     peer->last_tx = now;
     keypair->last_tx = now;
-    if (keypair->sending_counter >= REKEY_AFTER_MESSAGES ||
-        (keypair->initiator && wireguard_expired(keypair->keypair_millis, REKEY_AFTER_TIME))) {
-      peer->send_handshake = true;
-    }
     return out;
   }
 };
@@ -284,9 +376,19 @@ WireGuardPacketResult WireGuardPeerEngine::handle_packet(
     std::span<const std::uint8_t> packet) {
   return impl_->handle(packet);
 }
-std::vector<std::uint8_t> WireGuardPeerEngine::encrypt_ip_packet(
+std::optional<std::vector<std::uint8_t>> WireGuardPeerEngine::renewal_handshake() {
+  return impl_->renew();
+}
+std::optional<std::vector<std::uint8_t>> WireGuardPeerEngine::encrypt_ip_packet(
     std::span<const std::uint8_t> packet) {
   return impl_->encrypt(packet);
+}
+std::vector<std::vector<std::uint8_t>> WireGuardPeerEngine::send_ip_packet(
+    std::span<const std::uint8_t> packet) {
+  return impl_->send(packet);
+}
+std::vector<std::vector<std::uint8_t>> WireGuardPeerEngine::poll() {
+  return impl_->poll();
 }
 bool WireGuardPeerEngine::session_established() const noexcept {
   return impl_->established;

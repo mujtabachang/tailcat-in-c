@@ -11,6 +11,10 @@
 #include <string_view>
 #include <vector>
 
+namespace tailcat {
+void advance_wireguard_clock_for_testing(std::uint32_t millis);
+}
+
 namespace {
 
 std::vector<std::uint8_t> ipv6_packet(std::string_view payload) {
@@ -31,6 +35,78 @@ std::vector<std::uint8_t> ipv6_packet(std::string_view payload) {
   packet[27] = 0x5cU;
   std::copy(payload.begin(), payload.end(), packet.begin() + 40);
   return packet;
+}
+
+using Engine = tailcat::WireGuardPeerEngine;
+
+// Delivers one plaintext and reports whether it arrived.
+bool delivers(Engine& from, Engine& to, std::string_view payload) {
+  const auto plaintext = ipv6_packet(payload);
+  const auto encrypted = from.encrypt_ip_packet(plaintext);
+  if (!encrypted) return false;
+  const auto received = to.handle_packet(*encrypted);
+  return received.plaintext_ip && *received.plaintext_ip == plaintext;
+}
+
+// Completes a handshake, including the keepalive that confirms the new key.
+void finish_handshake(Engine& from, Engine& to, const std::vector<std::uint8_t>& initiation) {
+  const auto response = to.handle_packet(initiation);
+  assert(response.outbound.size() == 92U);
+  const auto confirmed = from.handle_packet(response.outbound);
+  assert(confirmed.session_established);
+  assert(confirmed.outbound.size() == 32U);
+  const auto keepalive = to.handle_packet(confirmed.outbound);
+  assert(keepalive.session_established && !keepalive.plaintext_ip);
+}
+
+void test_key_renewal(const tailcat::NodeKeyPair& client_identity,
+                      const tailcat::NodeKeyPair& server_identity) {
+  const auto advance = [](unsigned seconds) {
+    tailcat::advance_wireguard_clock_for_testing(seconds * 1000U);
+  };
+  Engine client(client_identity, server_identity.public_key);
+  Engine server(server_identity, client_identity.public_key);
+  assert(!client.renewal_handshake());
+  finish_handshake(client, server, client.create_handshake_initiation());
+
+  // The keepalive alone lets the responder send first.
+  assert(delivers(server, client, "server first"));
+  assert(!client.renewal_handshake() && !server.renewal_handshake());
+
+  // Only the initiator renews early, and the old key works meanwhile.
+  advance(121);
+  assert(!server.renewal_handshake());
+  assert(client.renewal_handshake());  // This one is lost.
+  assert(!client.renewal_handshake());
+  assert(delivers(client, server, "old key") && delivers(server, client, "old key"));
+  advance(5);
+  const auto retry = client.renewal_handshake();
+  assert(retry);
+  const auto in_flight = client.encrypt_ip_packet(ipv6_packet("in flight"));
+  finish_handshake(client, server, *retry);
+  assert(server.handle_packet(*in_flight).plaintext_ip);
+  assert(delivers(client, server, "new key") && delivers(server, client, "new key"));
+
+  // Past the first key's lifetime, the renewed one still works.
+  advance(60);
+  assert(delivers(client, server, "later") && delivers(server, client, "later"));
+
+  // After a long idle period nothing is sent, and either side can recover.
+  advance(600);
+  assert(!delivers(server, client, "expired") && !delivers(client, server, "expired"));
+  const auto from_server = server.renewal_handshake();
+  assert(from_server);
+  finish_handshake(server, client, *from_server);
+  assert(delivers(client, server, "recovered") && delivers(server, client, "recovered"));
+
+  // When both start at once, the connecting side's handshake wins.
+  advance(600);
+  const auto client_started = client.renewal_handshake();
+  const auto server_started = server.renewal_handshake();
+  assert(client_started && server_started);
+  assert(client.handle_packet(*server_started).outbound.empty());
+  finish_handshake(client, server, *client_started);
+  assert(delivers(client, server, "both") && delivers(server, client, "both"));
 }
 
 }  // namespace
@@ -63,7 +139,7 @@ int main() {
   assert(server.session_established());
 
   const auto first_plaintext = ipv6_packet("tailcat native WireGuard over DERP");
-  const auto first_ciphertext = client.encrypt_ip_packet(first_plaintext);
+  const auto first_ciphertext = client.encrypt_ip_packet(first_plaintext).value();
   assert(first_ciphertext.size() >= first_plaintext.size() + 32U);
   assert(first_ciphertext[0] == 4U);
 
@@ -77,10 +153,12 @@ int main() {
 
   // Once the responder has received transport data it can send on the session too.
   const auto second_plaintext = ipv6_packet("reply from native responder");
-  const auto second_ciphertext = server.encrypt_ip_packet(second_plaintext);
+  const auto second_ciphertext = server.encrypt_ip_packet(second_plaintext).value();
   const auto second_received = client.handle_packet(second_ciphertext);
   assert(second_received.plaintext_ip.has_value());
   assert(*second_received.plaintext_ip == second_plaintext);
+
+  test_key_renewal(client_identity, server_identity);
 
   return 0;
 }

@@ -30,4 +30,8 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
       - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+        # The same shell and limit as release.yml, so a release cannot fail on
+        # something this job did not see.
+        shell: bash
+        timeout-minutes: 10
+        run: ctest --preset ${{ matrix.preset }} --timeout 180
