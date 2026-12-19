@@ -313,6 +313,11 @@ if(TAILCAT_BUILD_TESTS)
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
       tailcat_socks_command_tests tailcat_sftp_server_tests)
     foreach(test_target IN LISTS TAILCAT_TEST_TARGETS)
+      if(MINGW)
+        # Link like the tailcat executable. Otherwise the tests load whichever
+        # MinGW runtime DLLs come first on PATH, such as Git Bash's own.
+        target_link_options(${test_target} PRIVATE -static -static-libgcc -static-libstdc++)
+      endif()
       if(MSVC)
         target_compile_options(${test_target} PRIVATE /UNDEBUG)
       else()
