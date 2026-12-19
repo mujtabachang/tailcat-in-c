@@ -22,7 +22,10 @@ Before changing `VERSION`:
 4. The release workflow validates that the tag does not already exist.
 5. It configures, builds, and runs CTest on Linux x86_64, macOS arm64, and Windows x86_64.
 6. It installs each executable into a clean staging directory and verifies `tailcat --version`.
-7. Only after all platform jobs succeed does it create the Git tag and GitHub Release.
+7. It packages the downloads, then unpacks and runs each one on a clean system.
+8. Only after all of these jobs succeed does it create the Git tag and GitHub Release.
+
+A pull request that changes `release.yml` runs everything except the last step.
 
 A hyphenated version such as `0.2.0-beta.1` is automatically marked as a prerelease when triggered by a `VERSION` push.
 

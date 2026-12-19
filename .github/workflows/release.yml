@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "VERSION"
+  # A trial run: builds, packages, and verifies, but does not publish.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       version:
@@ -37,6 +41,7 @@ jobs:
           fetch-depth: 0
 
       - name: Require main branch
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
@@ -52,7 +57,7 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
             VERSION="$(tr -d '\r\n' < VERSION)"
             if [[ "${VERSION}" == *-* ]]; then
               PRERELEASE=true
@@ -72,6 +77,7 @@ jobs:
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Require a new tag
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -88,11 +94,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Older systems than -latest, because the programs need at least the
+          # glibc or macOS version that they were built on.
+          - os: ubuntu-24.04
             preset: linux
             artifact: tailcat-linux-x86_64
             executable: tailcat
-          - os: macos-latest
+          - os: macos-15
             preset: macos
             artifact: tailcat-macos-arm64
             executable: tailcat
@@ -110,7 +118,7 @@ jobs:
 
       - name: Configure
         shell: bash
-        run: cmake --preset "${{ matrix.preset }}" -DTAILCAT_VERSION="${{ needs.validate.outputs.version }}" -DTAILCAT_BUILD_TESTS=ON
+        run: cmake --preset "${{ matrix.preset }}" -DTAILCAT_VERSION="${{ needs.validate.outputs.version }}" -DTAILCAT_BUILD_TESTS=ON -DTAILCAT_PORTABLE=ON
 
       - name: Build
         shell: bash
@@ -138,9 +146,107 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package:
+    name: Package downloads
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tailcat-*
+          path: release-assets
+
+      - name: Package artifacts and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Workflow artifacts do not keep the executable flag.
+          chmod +x release-assets/tailcat-{linux-x86_64,macos-arm64}/bin/tailcat
+          tar -C release-assets/tailcat-linux-x86_64/bin             -czf "tailcat-${VERSION}-linux-x86_64.tar.gz" tailcat
+          tar -C release-assets/tailcat-macos-arm64/bin             -czf "tailcat-${VERSION}-macos-arm64.tar.gz" tailcat
+          (
+            cd release-assets/tailcat-windows-x86_64/bin
+            zip -9 "${GITHUB_WORKSPACE}/tailcat-${VERSION}-windows-x86_64.zip" tailcat.exe
+          )
+          sha256sum             "tailcat-${VERSION}-linux-x86_64.tar.gz"             "tailcat-${VERSION}-macos-arm64.tar.gz"             "tailcat-${VERSION}-windows-x86_64.zip"             > SHA256SUMS
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            tailcat-*.tar.gz
+            tailcat-*.zip
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify ${{ matrix.package }} download
+    needs: [validate, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            package: linux-x86_64
+          - os: macos-latest
+            package: macos-arm64
+          - os: windows-latest
+            package: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+
+      # Clean containers have no OpenSSL or C++ runtime installed.
+      - name: Run in clean Linux containers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          mkdir out
+          tar -xzf "tailcat-${VERSION}-linux-x86_64.tar.gz" -C out
+          for image in ubuntu:24.04 debian:13-slim; do
+            docker run --rm -v "${PWD}/out:/out:ro" "${image}" /out/tailcat --version |
+              tee /dev/stderr | grep -F "tailcat ${VERSION}"
+          done
+
+      - name: Run on macOS using only system libraries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          tar -xzf "tailcat-${VERSION}-macos-arm64.tar.gz" -C out
+          ./out/tailcat --version | tee /dev/stderr | grep -F "tailcat ${VERSION}"
+          otool -L out/tailcat
+          if otool -L out/tailcat | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib|/System)/'; then
+            echo "The macOS program needs a library that macOS does not include."
+            exit 1
+          fi
+
+      - name: Run on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive "tailcat-$env:VERSION-windows-x86_64.zip" out
+          $output = & ./out/tailcat.exe --version
+          $output
+          if ($LASTEXITCODE -ne 0 -or "$output" -notlike "tailcat $env:VERSION*") { exit 1 }
+
   publish:
     name: Publish GitHub Release
-    needs: [validate, build]
+    if: github.event_name != 'pull_request'
+    needs: [validate, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,25 +263,10 @@ jobs:
             exit 1
           fi
 
-      - name: Download native artifacts
+      - name: Download packages
         uses: actions/download-artifact@v4
         with:
-          pattern: tailcat-*
-          path: release-assets
-
-      - name: Package artifacts and checksums
-        shell: bash
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          set -euo pipefail
-          tar -C release-assets/tailcat-linux-x86_64/bin             -czf "tailcat-${VERSION}-linux-x86_64.tar.gz" tailcat
-          tar -C release-assets/tailcat-macos-arm64/bin             -czf "tailcat-${VERSION}-macos-arm64.tar.gz" tailcat
-          (
-            cd release-assets/tailcat-windows-x86_64/bin
-            zip -9 "${GITHUB_WORKSPACE}/tailcat-${VERSION}-windows-x86_64.zip" tailcat.exe
-          )
-          sha256sum             "tailcat-${VERSION}-linux-x86_64.tar.gz"             "tailcat-${VERSION}-macos-arm64.tar.gz"             "tailcat-${VERSION}-windows-x86_64.zip"             > SHA256SUMS
+          name: release-packages
 
       - name: Create tag and GitHub Release
         shell: bash
