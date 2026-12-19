@@ -42,15 +42,38 @@
 #define LWIP_IPV6_MLD 0
 
 #define MEM_ALIGNMENT 8
-#define MEM_SIZE (256 * 1024)
 #define MEMP_NUM_TCP_PCB 32
 #define MEMP_NUM_TCP_PCB_LISTEN 16
-#define MEMP_NUM_TCP_SEG 128
 #define MEMP_NUM_UDP_PCB 32
 #define TCP_MSS 1280
-#define TCP_WND (16 * TCP_MSS)
-#define TCP_SND_BUF (16 * TCP_MSS)
-#define TCP_SND_QUEUELEN 64
+
+/* One stream moves at most one window per round trip, and relayed paths can
+ * have round trips of several hundred milliseconds. Windows above 64 KiB need
+ * RFC 7323 scaling; peers that do not offer it fall back to 64 KiB.
+ */
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 4
+#define TCP_WND (512 * 1024)
+/* Report out-of-order data so that gVisor peers resend only what was lost. */
+#define LWIP_TCP_SACK_OUT 1
+#define TCP_SND_BUF (512 * 1024)
+#define TCP_SND_QUEUELEN (2 * (TCP_SND_BUF / TCP_MSS) + 2)
+/* The default, half of TCP_SND_BUF, does not fit lwIP's 16-bit limit. */
+#define TCP_SNDLOWAT (32 * 1024)
+
+/* Memory stays bounded as follows:
+ *  - Unsent and unacknowledged data comes from malloc, at most TCP_SND_BUF for
+ *    each of the MEMP_NUM_TCP_PCB connections, so an idle stack costs nothing
+ *    and one stalled connection cannot starve the others.
+ *  - Received packets come from the fixed pbuf pool. Only out-of-order data
+ *    stays there; when the pool runs dry lwIP discards that data and the
+ *    sender retransmits it. TCP_WND must fit in the pool.
+ *  - In-order data waits in LwipTcpStream, at most TCP_WND per connection,
+ *    because the window reopens only as the application reads.
+ */
+#define MEM_LIBC_MALLOC 1
+#define PBUF_POOL_SIZE 1024
+#define MEMP_NUM_TCP_SEG 8192
 
 #define LWIP_CHECKSUM_CTRL_PER_NETIF 0
 #define CHECKSUM_GEN_UDP 1
