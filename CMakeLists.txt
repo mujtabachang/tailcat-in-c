@@ -190,6 +190,7 @@ add_library(tailcat_core STATIC
   src/saved_key.cpp
   src/derp.cpp
   src/derp_http.cpp
+  src/derp_reconnect.cpp
   src/derp_map.cpp
   src/rendezvous.cpp
   src/wireguard_engine.cpp
@@ -275,6 +276,9 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_derp_http_tests tests/derp_http_test.cpp)
     target_link_libraries(tailcat_derp_http_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_derp_http COMMAND tailcat_derp_http_tests)
+    add_executable(tailcat_derp_reconnect_tests tests/derp_reconnect_test.cpp)
+    target_link_libraries(tailcat_derp_reconnect_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_derp_reconnect COMMAND tailcat_derp_reconnect_tests)
 
     add_executable(tailcat_rendezvous_tests tests/rendezvous_test.cpp)
     target_link_libraries(tailcat_rendezvous_tests PRIVATE tailcat_core)
@@ -332,7 +336,7 @@ if(TAILCAT_BUILD_TESTS)
     set(TAILCAT_TEST_TARGETS
       tailcat_tests tailcat_address_resolver_tests tailcat_protocol_tests
       tailcat_ip_tests tailcat_lwip_tests tailcat_lwip_tcp_tests
-      tailcat_lwip_udp_tests tailcat_derp_tests tailcat_derp_http_tests
+      tailcat_lwip_udp_tests tailcat_derp_tests tailcat_derp_http_tests tailcat_derp_reconnect_tests
       tailcat_rendezvous_tests
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
       tailcat_wireguard_rekey_tests

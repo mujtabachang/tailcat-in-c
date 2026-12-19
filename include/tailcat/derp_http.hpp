@@ -15,11 +15,20 @@
 
 namespace tailcat {
 
+struct DerpTimeouts {
+  // How long to wait for each reply while connecting.
+  std::chrono::milliseconds handshake{10'000};
+  // How long the relay may send nothing before the connection counts as dead.
+  // Relays send a keep-alive about every minute. Upstream uses the same limit.
+  std::chrono::milliseconds silence{120'000};
+};
+
 // A DERP-over-HTTPS client using libcurl only as the verified TLS carrier.
 // HTTP upgrade bytes and all DERP protocol framing are implemented by Tailcat.
 class DerpHttpClient final : public DerpTransport {
  public:
-  DerpHttpClient(DerpNode node, NodeKeyPair identity, std::string app_name);
+  DerpHttpClient(DerpNode node, NodeKeyPair identity, std::string app_name,
+                 DerpTimeouts timeouts = {});
   ~DerpHttpClient() override;
   DerpHttpClient(const DerpHttpClient&) = delete;
   DerpHttpClient& operator=(const DerpHttpClient&) = delete;
