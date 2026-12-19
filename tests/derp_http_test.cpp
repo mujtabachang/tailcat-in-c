@@ -5,6 +5,7 @@
 #include "tailcat/derp.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/host_tcp.hpp"
+#include "tailcat/platform.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -110,6 +111,7 @@ void run_relay(tailcat::HostTcpListener& listener, const tailcat::NodeKeyPair& r
 
 int main() try {
   using namespace std::chrono_literals;
+  tailcat::initialize_platform();
   tailcat::initialize_crypto();
   const auto relay_key = tailcat::generate_node_key();
   const auto client_key = tailcat::generate_node_key();
