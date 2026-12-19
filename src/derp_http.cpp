@@ -5,6 +5,12 @@
 
 #include <curl/curl.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <poll.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -14,7 +20,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -43,6 +48,7 @@ struct DerpHttpClient::Impl {
   Key32 server_public{};
   bool is_connected = false;
   std::vector<std::uint8_t> receive_buffer;
+  std::size_t receive_offset = 0U;  // Start of the first frame not yet taken.
 
   Impl(DerpNode n, NodeKeyPair i, std::string app)
       : node(std::move(n)), identity(std::move(i)), app_name(std::move(app)) {}
@@ -70,6 +76,7 @@ struct DerpHttpClient::Impl {
   void close() noexcept {
     is_connected = false;
     receive_buffer.clear();
+    receive_offset = 0U;
     if (curl != nullptr) {
       curl_easy_cleanup(curl);
       curl = nullptr;
@@ -86,13 +93,67 @@ struct DerpHttpClient::Impl {
     if (rc != CURLE_OK) throw std::runtime_error("curl option failed: " + curl_error(rc));
   }
 
+  // Sleep until the relay socket is ready or the timeout passes. The wait is
+  // capped because TLS may hold state that socket readiness does not show.
+  void wait_for_socket(bool readable, bool writable, std::chrono::milliseconds timeout) {
+    constexpr std::chrono::milliseconds max_wait{20};
+    curl_socket_t socket = CURL_SOCKET_BAD;
+    const auto rc = curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &socket);
+    if (rc != CURLE_OK || socket == CURL_SOCKET_BAD) {
+      throw std::runtime_error("DERP connection has no active socket");
+    }
+    const auto wait = static_cast<int>(
+        std::clamp(timeout, std::chrono::milliseconds{1}, max_wait).count());
+#ifdef _WIN32
+    WSAPOLLFD descriptor{};
+#else
+    pollfd descriptor{};
+#endif
+    descriptor.fd = socket;
+    descriptor.events = static_cast<short>((readable ? POLLIN : 0) | (writable ? POLLOUT : 0));
+#ifdef _WIN32
+    (void)WSAPoll(&descriptor, 1, wait);
+#else
+    (void)::poll(&descriptor, 1, wait);
+#endif
+  }
+
+  std::size_t buffered() const noexcept { return receive_buffer.size() - receive_offset; }
+
+  // Read once without waiting. Returns false when nothing is available.
+  bool receive_available() {
+    std::array<std::uint8_t, 16U * 1024U> temp;
+    std::size_t n = 0;
+    const auto rc = curl_easy_recv(curl, temp.data(), temp.size(), &n);
+    if (rc == CURLE_AGAIN) return false;
+    if (rc != CURLE_OK) {
+      throw std::runtime_error("DERP TLS receive failed: " + curl_error(rc));
+    }
+    if (n == 0U) throw std::runtime_error("DERP TLS connection closed while reading");
+    // Drop consumed frames once they are at least half of the buffer, so that
+    // taking many small frames from a large backlog stays linear.
+    if (receive_offset >= buffered()) {
+      receive_buffer.erase(receive_buffer.begin(),
+                           receive_buffer.begin() + static_cast<std::ptrdiff_t>(receive_offset));
+      receive_offset = 0U;
+    }
+    receive_buffer.insert(receive_buffer.end(), temp.begin(),
+                          temp.begin() + static_cast<std::ptrdiff_t>(n));
+    return true;
+  }
+
   void send_all(const std::uint8_t* data, std::size_t size) {
+    // While the socket is full, keep reading: the relay drops packets for a
+    // client that stops, including the ACKs for what we are sending.
+    constexpr std::size_t max_backlog = 4U * 1024U * 1024U;
     std::size_t sent = 0;
     while (sent < size) {
       std::size_t n = 0;
       const auto rc = curl_easy_send(curl, data + sent, size - sent, &n);
       if (rc == CURLE_AGAIN) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const bool can_read = buffered() < max_backlog;
+        if (can_read && receive_available()) continue;
+        wait_for_socket(can_read, true, std::chrono::milliseconds(20));
         continue;
       }
       if (rc != CURLE_OK) throw std::runtime_error("DERP TLS send failed: " + curl_error(rc));
@@ -110,45 +171,38 @@ struct DerpHttpClient::Impl {
   std::optional<DerpFrame> take_buffered_frame() {
     constexpr std::size_t header_size = 5U;
     constexpr std::uint32_t max_frame_size = 10U * 1024U * 1024U;
-    if (receive_buffer.size() < header_size) return std::nullopt;
+    if (buffered() < header_size) return std::nullopt;
 
-    const std::uint32_t len = (static_cast<std::uint32_t>(receive_buffer[1]) << 24U) |
-                              (static_cast<std::uint32_t>(receive_buffer[2]) << 16U) |
-                              (static_cast<std::uint32_t>(receive_buffer[3]) << 8U) |
-                              static_cast<std::uint32_t>(receive_buffer[4]);
+    const auto* header = receive_buffer.data() + receive_offset;
+    const std::uint32_t len = (static_cast<std::uint32_t>(header[1]) << 24U) |
+                              (static_cast<std::uint32_t>(header[2]) << 16U) |
+                              (static_cast<std::uint32_t>(header[3]) << 8U) |
+                              static_cast<std::uint32_t>(header[4]);
     if (len > max_frame_size) throw std::runtime_error("DERP frame exceeds safety limit");
     const auto payload_size = static_cast<std::size_t>(len);
     if (payload_size > std::numeric_limits<std::size_t>::max() - header_size) {
       throw std::runtime_error("DERP frame length overflow");
     }
     const auto frame_size = header_size + payload_size;
-    if (receive_buffer.size() < frame_size) return std::nullopt;
+    if (buffered() < frame_size) return std::nullopt;
 
     DerpFrame frame;
-    frame.type = static_cast<DerpFrameType>(receive_buffer[0]);
-    frame.payload.assign(receive_buffer.begin() + static_cast<std::ptrdiff_t>(header_size),
-                         receive_buffer.begin() + static_cast<std::ptrdiff_t>(frame_size));
-    receive_buffer.erase(receive_buffer.begin(),
-                         receive_buffer.begin() + static_cast<std::ptrdiff_t>(frame_size));
+    frame.type = static_cast<DerpFrameType>(header[0]);
+    frame.payload.assign(header + header_size, header + frame_size);
+    receive_offset += frame_size;
     return frame;
   }
 
   bool receive_some(std::optional<Clock::time_point> deadline) {
-    std::array<std::uint8_t, 16U * 1024U> temp{};
     for (;;) {
-      std::size_t n = 0;
-      const auto rc = curl_easy_recv(curl, temp.data(), temp.size(), &n);
-      if (rc == CURLE_OK) {
-        if (n == 0U) throw std::runtime_error("DERP TLS connection closed while reading");
-        receive_buffer.insert(receive_buffer.end(), temp.begin(),
-                              temp.begin() + static_cast<std::ptrdiff_t>(n));
-        return true;
+      if (receive_available()) return true;
+      auto wait = std::chrono::milliseconds(20);
+      if (deadline) {
+        const auto now = Clock::now();
+        if (now >= *deadline) return false;
+        wait = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now);
       }
-      if (rc != CURLE_AGAIN) {
-        throw std::runtime_error("DERP TLS receive failed: " + curl_error(rc));
-      }
-      if (deadline && Clock::now() >= *deadline) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      wait_for_socket(true, false, wait);
     }
   }
 

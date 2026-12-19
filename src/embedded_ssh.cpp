@@ -936,7 +936,9 @@ struct EmbeddedSshServer::Impl {
             connection.pending_to_ssh.size() - connection.pending_to_ssh_offset);
         connection.pending_to_ssh_offset += socket_send_some(connection.bridge.get(), remaining);
       }
-      if (connection.tunnel->eof() && !connection.bridge_write_shutdown) {
+      if (connection.tunnel->eof() && !connection.bridge_write_shutdown &&
+          connection.tunnel->buffered() == 0U &&
+          connection.pending_to_ssh_offset == connection.pending_to_ssh.size()) {
         shutdown_socket_write(connection.bridge.get());
         connection.bridge_write_shutdown = true;
       }

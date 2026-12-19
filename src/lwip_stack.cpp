@@ -69,13 +69,26 @@ struct LwipTcpStream::Impl {
     tcp_abort(pcb);
     pcb = nullptr;
   }
+
+  // Reopen the receive window by the amount the application has consumed.
+  void acknowledge(std::size_t size) noexcept {
+    // Once both directions have finished, the window no longer matters and lwIP
+    // may release the TIME_WAIT pcb without telling us.
+    if (pcb == nullptr || (is_eof && write_closed)) return;
+    while (size > 0U) {
+      const auto step = static_cast<u16_t>(std::min(
+          size, static_cast<std::size_t>(std::numeric_limits<u16_t>::max())));
+      tcp_recved(pcb, step);
+      size -= step;
+    }
+  }
 };
 
 namespace {
 
 void configure_stream(const std::shared_ptr<LwipTcpStream::Impl>& stream);
 
-err_t stream_recv(void* arg, tcp_pcb* pcb, pbuf* p, err_t err) {
+err_t stream_recv(void* arg, tcp_pcb*, pbuf* p, err_t err) {
   auto* stream = static_cast<LwipTcpStream::Impl*>(arg);
   if (stream == nullptr) {
     if (p != nullptr) pbuf_free(p);
@@ -97,7 +110,8 @@ err_t stream_recv(void* arg, tcp_pcb* pcb, pbuf* p, err_t err) {
     return ERR_BUF;
   }
   stream->received.insert(stream->received.end(), temp.begin(), temp.end());
-  tcp_recved(pcb, p->tot_len);
+  // The window stays closed by this amount until read_available() takes the
+  // data, so a sender cannot outrun the application by more than TCP_WND.
   pbuf_free(p);
   return ERR_OK;
 }
@@ -232,12 +246,10 @@ std::size_t LwipTcpStream::write(std::span<const std::uint8_t> data) {
 
 std::vector<std::uint8_t> LwipTcpStream::read_available(std::size_t max_bytes) {
   const auto count = std::min(max_bytes, impl_->received.size());
-  std::vector<std::uint8_t> out;
-  out.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    out.push_back(impl_->received.front());
-    impl_->received.pop_front();
-  }
+  const auto end = impl_->received.begin() + static_cast<std::ptrdiff_t>(count);
+  std::vector<std::uint8_t> out(impl_->received.begin(), end);
+  impl_->received.erase(impl_->received.begin(), end);
+  impl_->acknowledge(count);
   return out;
 }
 
@@ -250,6 +262,9 @@ void LwipTcpStream::shutdown_write() {
 
 void LwipTcpStream::close() {
   if (impl_->pcb == nullptr) return;
+  // tcp_close() resets the connection instead of sending FIN when received data
+  // is still unacknowledged to lwIP, which would discard our own queued data.
+  impl_->acknowledge(impl_->received.size());
   auto* pcb = impl_->pcb;
   tcp_arg(pcb, nullptr);
   tcp_recv(pcb, nullptr);
@@ -356,8 +371,10 @@ void LwipStack::input_ip(std::span<const std::uint8_t> packet) {
   if (packet.size() > static_cast<std::size_t>(std::numeric_limits<u16_t>::max())) {
     throw std::length_error("IPv6 packet exceeds lwIP pbuf size");
   }
-  auto* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(packet.size()), PBUF_RAM);
-  if (p == nullptr) throw std::runtime_error("pbuf_alloc failed");
+  auto* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(packet.size()), PBUF_POOL);
+  // An exhausted pool is packet loss, not a fatal error: poll() makes lwIP free
+  // its out-of-order queues and the sender retransmits.
+  if (p == nullptr) return;
   if (pbuf_take(p, packet.data(), packet.size()) != ERR_OK) {
     pbuf_free(p);
     throw std::runtime_error("pbuf_take failed");
