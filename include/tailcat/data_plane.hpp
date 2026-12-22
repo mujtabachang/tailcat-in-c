@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -45,6 +46,7 @@ class TailcatClientDataPlane {
   WireGuardDerpPeer wireguard_;
   Ip6Address server_address_{};
   LwipStack stack_;
+  std::uint64_t reconnects_seen_ = 0U;
 };
 
 // Server-side shared data plane. One DERP connection and one lwIP stack serve

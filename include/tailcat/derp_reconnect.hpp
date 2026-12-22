@@ -15,7 +15,7 @@
 
 namespace tailcat {
 
-// Keeps a server on its relay: when the DERP connection fails, receive_for
+// Keeps a long-running command on its relay: when the DERP connection fails, receive_for
 // reconnects with the same node key, retrying until it succeeds.
 //
 // Packets sent while disconnected are dropped. WireGuard and TCP retransmit, so
@@ -41,6 +41,7 @@ class ReconnectingDerpTransport final : public DerpTransport {
   // While disconnected, a call that makes an attempt can exceed timeout by the
   // time the attempt takes.
   std::optional<DerpFrame> receive_for(std::chrono::milliseconds timeout) override;
+  std::uint64_t reconnects() const noexcept override { return reconnects_; }
 
  private:
   void lost(const std::string& reason);
@@ -53,6 +54,10 @@ class ReconnectingDerpTransport final : public DerpTransport {
   std::chrono::steady_clock::time_point connected_at_ = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point next_attempt_{};
   std::string last_failure_;
+  std::uint64_t reconnects_ = 0U;
 };
+
+// Prints the messages of ReconnectingDerpTransport to stderr.
+void log_relay_change(const std::string& message);
 
 }  // namespace tailcat

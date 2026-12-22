@@ -77,6 +77,9 @@ class LwipStack {
   void input_ip(std::span<const std::uint8_t> packet);
   // Drive lwIP timers; call regularly from the Tailcat network event loop.
   void poll();
+  // Resend unacknowledged TCP data now. TCP waits longer after each lost packet,
+  // so after an outage the next retry can be minutes away.
+  void retransmit_now();
 
  private:
   struct Impl;

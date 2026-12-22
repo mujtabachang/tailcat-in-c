@@ -7,6 +7,7 @@
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/derp_reconnect.hpp"
 #include "tailcat/host_relay.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
@@ -394,7 +395,8 @@ int run_socks_command(const std::vector<std::string>& args, bool verbose,
   const auto identity = client_identity(key_name);
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
-  TailcatClientDataPlane data(derp, identity, std::move(info));
+  ReconnectingDerpTransport relay(derp, log_relay_change);
+  TailcatClientDataPlane data(relay, identity, std::move(info));
   data.connect(15s);
 
   const auto bind = parse_socks_listen_address(listen);

@@ -24,6 +24,9 @@ class DerpTransport {
                            const std::vector<std::uint8_t>& packet) = 0;
   virtual void send_pong(const std::array<std::uint8_t, 8>& value) = 0;
   virtual std::optional<DerpFrame> receive_for(std::chrono::milliseconds timeout) = 0;
+  // How many times a lost connection was replaced. Packets sent in between were
+  // dropped.
+  virtual std::uint64_t reconnects() const noexcept { return 0U; }
 };
 
 }  // namespace tailcat
