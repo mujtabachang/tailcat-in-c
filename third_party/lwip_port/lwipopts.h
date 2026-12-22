@@ -42,7 +42,9 @@
 #define LWIP_IPV6_MLD 0
 
 #define MEM_ALIGNMENT 8
-#define MEMP_NUM_TCP_PCB 32
+/* Shared by all clients of a server. Each forwarded connection also takes a
+ * host socket and a thread; see initialize_platform() for the file limit. */
+#define MEMP_NUM_TCP_PCB 256
 #define MEMP_NUM_TCP_PCB_LISTEN 16
 #define MEMP_NUM_UDP_PCB 32
 #define TCP_MSS 1280
@@ -73,7 +75,7 @@
  */
 #define MEM_LIBC_MALLOC 1
 #define PBUF_POOL_SIZE 1024
-#define MEMP_NUM_TCP_SEG 8192
+#define MEMP_NUM_TCP_SEG 32768
 
 #define LWIP_CHECKSUM_CTRL_PER_NETIF 0
 #define CHECKSUM_GEN_UDP 1

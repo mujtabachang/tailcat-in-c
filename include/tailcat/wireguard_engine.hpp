@@ -5,6 +5,7 @@
 #include "tailcat/crypto.hpp"
 #include "tailcat/protocol.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -32,6 +33,7 @@ class WireGuardPeerEngine {
   WireGuardPeerEngine(WireGuardPeerEngine&&) noexcept;
   WireGuardPeerEngine& operator=(WireGuardPeerEngine&&) noexcept;
 
+  static bool is_handshake_initiation(std::span<const std::uint8_t> packet) noexcept;
   std::vector<std::uint8_t> create_handshake_initiation();
   WireGuardPacketResult handle_packet(std::span<const std::uint8_t> packet);
 
@@ -55,6 +57,9 @@ class WireGuardPeerEngine {
       std::span<const std::uint8_t> packet);
 
   bool session_established() const noexcept;
+  // Time since the last authenticated packet from the peer, or since this object
+  // was created.
+  std::chrono::milliseconds quiet_for() const noexcept;
   const Key32& peer_public_key() const noexcept;
 
  private:

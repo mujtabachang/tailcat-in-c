@@ -114,6 +114,7 @@ struct WireGuardPeerEngine::Impl {
   std::optional<std::uint32_t> last_handshake;  // Last initiation or response sent.
   std::optional<std::uint32_t> renewing_since;  // Set while a new key is wanted.
   std::deque<std::vector<std::uint8_t>> held;   // Waiting for a usable key.
+  std::uint32_t last_heard = wireguard_sys_now();
 
   Impl(NodeKeyPair local_identity, Key32 peer_public,
        std::optional<Key32> preshared_key)
@@ -369,12 +370,19 @@ WireGuardPeerEngine::~WireGuardPeerEngine() = default;
 WireGuardPeerEngine::WireGuardPeerEngine(WireGuardPeerEngine&&) noexcept = default;
 WireGuardPeerEngine& WireGuardPeerEngine::operator=(WireGuardPeerEngine&&) noexcept = default;
 
+bool WireGuardPeerEngine::is_handshake_initiation(
+    std::span<const std::uint8_t> packet) noexcept {
+  return packet.size() == sizeof(message_handshake_initiation) &&
+         load_u32_le(packet.data()) == MESSAGE_HANDSHAKE_INITIATION;
+}
 std::vector<std::uint8_t> WireGuardPeerEngine::create_handshake_initiation() {
   return impl_->initiate();
 }
 WireGuardPacketResult WireGuardPeerEngine::handle_packet(
     std::span<const std::uint8_t> packet) {
-  return impl_->handle(packet);
+  auto result = impl_->handle(packet);
+  if (result.session_established) impl_->last_heard = wireguard_sys_now();
+  return result;
 }
 std::optional<std::vector<std::uint8_t>> WireGuardPeerEngine::renewal_handshake() {
   return impl_->renew();
@@ -392,6 +400,10 @@ std::vector<std::vector<std::uint8_t>> WireGuardPeerEngine::poll() {
 }
 bool WireGuardPeerEngine::session_established() const noexcept {
   return impl_->established;
+}
+std::chrono::milliseconds WireGuardPeerEngine::quiet_for() const noexcept {
+  // Unsigned, so that this stays right when the clock wraps.
+  return std::chrono::milliseconds(wireguard_sys_now() - impl_->last_heard);
 }
 const Key32& WireGuardPeerEngine::peer_public_key() const noexcept {
   return impl_->remote;

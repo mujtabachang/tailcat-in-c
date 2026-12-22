@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -40,6 +41,15 @@ void initialize_platform() {
   WSADATA data{};
   if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
     throw std::runtime_error("WSAStartup failed");
+  }
+#else
+  // Every forwarded connection needs a file descriptor, and macOS allows 256 by
+  // default. Child processes inherit this, and select() cannot handle more.
+  constexpr rlim_t wanted = 1024U;
+  rlimit files{};
+  if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < wanted) {
+    files.rlim_cur = std::min(wanted, files.rlim_max);
+    (void)setrlimit(RLIMIT_NOFILE, &files);  // Best effort.
   }
 #endif
 }

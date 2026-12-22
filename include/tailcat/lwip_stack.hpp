@@ -80,6 +80,8 @@ class LwipStack {
   // Resend unacknowledged TCP data now. TCP waits longer after each lost packet,
   // so after an outage the next retry can be minutes away.
   void retransmit_now();
+  // Whether a TCP connection or connected UDP socket to this address exists.
+  bool has_connection_to(const Ip6Address& remote) const noexcept;
 
  private:
   struct Impl;
