@@ -63,6 +63,10 @@ bool TailcatClientDataPlane::pump_for(std::chrono::milliseconds timeout) {
   if (timeout.count() < 0) throw std::invalid_argument("negative Tailcat pump timeout");
   const auto packet = wireguard_.pump_for(timeout);
   if (packet) stack_.input_ip(*packet);
+  if (const auto count = transport_.reconnects(); count != reconnects_seen_) {
+    reconnects_seen_ = count;
+    stack_.retransmit_now();
+  }
   stack_.poll();
   return packet.has_value();
 }
@@ -102,6 +106,7 @@ struct TailcatServerDataPlane::Impl {
   std::map<Key32, std::unique_ptr<Peer>> peers;
   std::map<Ip6Address, Peer*> peers_by_ip;
   LwipStack stack;
+  std::uint64_t reconnects_seen = 0U;
 
   Impl(DerpTransport& derp, NodeKeyPair server_identity,
        std::optional<Key32> preshared_key, AllowPeer allow_peer)
@@ -151,6 +156,10 @@ struct TailcatServerDataPlane::Impl {
 
   // Run the timers of the lwIP stack and of every WireGuard session.
   void poll() {
+    if (const auto count = transport.reconnects(); count != reconnects_seen) {
+      reconnects_seen = count;
+      stack.retransmit_now();
+    }
     stack.poll();
     for (const auto& [node, peer] : peers) {
       send_all(*peer, peer->wireguard.poll());

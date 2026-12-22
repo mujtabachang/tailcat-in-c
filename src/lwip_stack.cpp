@@ -8,6 +8,7 @@ extern "C" {
 #include "lwip/ip6.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/priv/tcp_priv.h"
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 }
@@ -384,5 +385,21 @@ void LwipStack::input_ip(std::span<const std::uint8_t> packet) {
 }
 
 void LwipStack::poll() { sys_check_timeouts(); }
+
+void LwipStack::retransmit_now() {
+  for (auto* pcb = tcp_active_pcbs; pcb != nullptr; pcb = pcb->next) {
+    if (pcb->unacked != nullptr) {
+      // Forget the failed attempts, which only measured the outage.
+      pcb->nrtx = 0U;
+      pcb->rto = static_cast<s16_t>((pcb->sa >> 3) + pcb->sv);
+      pcb->rtime = 0;
+      tcp_rexmit_rto(pcb);
+    } else if (pcb->state >= ESTABLISHED) {
+      // The peer may be waiting for a window update that was lost.
+      tcp_ack_now(pcb);
+      (void)tcp_output(pcb);
+    }
+  }
+}
 
 }  // namespace tailcat

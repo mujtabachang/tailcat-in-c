@@ -8,6 +8,7 @@
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/derp_reconnect.hpp"
 #include "tailcat/local_forward.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/protocol.hpp"
@@ -87,7 +88,8 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
 
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
-  TailcatClientDataPlane data(derp, identity, std::move(info));
+  ReconnectingDerpTransport relay(derp, log_relay_change);
+  TailcatClientDataPlane data(relay, identity, std::move(info));
   data.connect(15s);
   LocalTcpForwarder forwarder(data, std::move(mappings), bind_address);
 

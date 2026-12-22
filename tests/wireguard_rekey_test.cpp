@@ -59,8 +59,9 @@ Bytes bytes(const std::string& text) { return Bytes(text.begin(), text.end()); }
 class FakeDerp final : public tailcat::DerpTransport {
  public:
   void send_packet(const tailcat::Key32&, const Bytes& packet) override {
-    if (on_send) on_send(packet);
+    if (on_send && !down) on_send(packet);
   }
+  std::uint64_t reconnects() const noexcept override { return reconnected; }
   void send_pong(const std::array<std::uint8_t, 8>&) override {}
   std::optional<tailcat::DerpFrame> receive_for(
       std::chrono::milliseconds) override {
@@ -77,6 +78,8 @@ class FakeDerp final : public tailcat::DerpTransport {
   }
 
   std::function<void(const Bytes&)> on_send;
+  bool down = false;
+  std::uint64_t reconnected = 0U;
   std::deque<tailcat::DerpFrame> incoming;
 };
 
@@ -295,6 +298,28 @@ struct EnginePair {
 
 // Renewal is normally decided when sending. The side that created the key must
 // also renew it, shortly before it expires, if all it does is receive.
+// After an outage, TCP must not sit out the retry delay it built up.
+void test_stream_resumes_when_relay_returns() {
+  ClientHarness h;
+  h.round_trip("before the outage");
+  h.derp.down = true;
+  const auto data = bytes("sent during the outage");
+  require(h.stream->write(data) == data.size(), "short TCP write");
+  auto until = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < until) (void)h.client->pump_for(1ms);
+  h.derp.down = false;
+  ++h.derp.reconnected;
+  Bytes received;
+  until = std::chrono::steady_clock::now() + 400ms;
+  while (received != data) {
+    require(std::chrono::steady_clock::now() < until, "stream did not resume at once");
+    (void)h.client->pump_for(1ms);
+    const auto chunk = h.stream->read_available();
+    received.insert(received.end(), chunk.begin(), chunk.end());
+  }
+  h.round_trip("after the outage");
+}
+
 void test_receiving_initiator_renews() {
   EnginePair pair;
   const auto receive = [&] {
@@ -439,6 +464,7 @@ int main() {
   RUN(test_stream_crosses_key_lifetime);
   RUN(test_lost_handshakes_do_not_disturb_stream);
   RUN(test_idle_stream_resumes);
+  RUN(test_stream_resumes_when_relay_returns);
   RUN(test_receiving_initiator_renews);
   RUN(test_held_packets_survive_simultaneous_start);
   RUN(test_held_packets_are_bounded);

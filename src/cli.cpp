@@ -278,10 +278,6 @@ void log_server_address(const ServerBootstrap& server, bool verbose) {
   }
 }
 
-void log_relay_change(const std::string& message) {
-  std::cerr << "# " << message << '\n';
-}
-
 int run_default_server(bool verbose, const std::string& key_name) {
   prepare_binary_stdio();
   auto server = make_server_bootstrap(std::nullopt, key_name);

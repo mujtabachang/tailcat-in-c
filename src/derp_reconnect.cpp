@@ -4,6 +4,7 @@
 #include "tailcat/derp_reconnect.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -23,6 +24,10 @@ std::chrono::milliseconds jittered(std::chrono::milliseconds delay) {
 }
 
 }  // namespace
+
+void log_relay_change(const std::string& message) {
+  std::cerr << "# " << message << '\n';
+}
 
 ReconnectingDerpTransport::ReconnectingDerpTransport(DerpHttpClient& client, Log log)
     : client_(client), log_(std::move(log)) {}
@@ -54,6 +59,7 @@ void ReconnectingDerpTransport::reconnect() {
     return;
   }
   connected_at_ = Clock::now();
+  ++reconnects_;
   if (log_) log_("reconnected to the relay");
 }
 
