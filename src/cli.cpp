@@ -8,6 +8,7 @@
 #include "tailcat/crypto.hpp"
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
+#include "tailcat/derp_reconnect.hpp"
 #include "tailcat/derp_map.hpp"
 #include "tailcat/embedded_ssh.hpp"
 #include "tailcat/extra_commands.hpp"
@@ -277,12 +278,17 @@ void log_server_address(const ServerBootstrap& server, bool verbose) {
   }
 }
 
+void log_relay_change(const std::string& message) {
+  std::cerr << "# " << message << '\n';
+}
+
 int run_default_server(bool verbose, const std::string& key_name) {
   prepare_binary_stdio();
   auto server = make_server_bootstrap(std::nullopt, key_name);
   DerpHttpClient derp(server.node, server.identity, "tailcat");
   derp.connect();
-  TailcatServerDataPlane data(derp, server.identity, server.psk);
+  ReconnectingDerpTransport relay(derp, log_relay_change);
+  TailcatServerDataPlane data(relay, server.identity, server.psk);
   auto listener = data.listen(1U);
   log_server_address(server, verbose);
 
@@ -399,6 +405,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   auto server = make_server_bootstrap(psk_override, key_name);
   DerpHttpClient derp(server.node, server.identity, "tailcat");
   derp.connect();
+  ReconnectingDerpTransport relay(derp, log_relay_change);
   TailcatServerDataPlane::AllowPeer allow;
   if (allow_keys) {
     const auto configured = *allow_keys;
@@ -406,7 +413,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
       return std::find(configured.begin(), configured.end(), peer) != configured.end();
     };
   }
-  TailcatServerDataPlane data(derp, server.identity, server.psk, std::move(allow));
+  TailcatServerDataPlane data(relay, server.identity, server.psk, std::move(allow));
   std::unique_ptr<EmbeddedSshServer> embedded_ssh;
   std::unique_ptr<ServedTcpPorts> forwarding;
   if (embedded_ssh_service) {
