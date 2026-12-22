@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -136,6 +137,29 @@ struct TailcatServerDataPlane::Impl {
     return raw;
   }
 
+  void forget_silent_peers() {
+    for (auto it = peers.begin(); it != peers.end();) {
+      const auto& peer = *it->second;
+      if (peer.wireguard.quiet_for() < kForgetPeerAfter ||
+          stack.has_connection_to(peer.address)) {
+        ++it;
+        continue;
+      }
+      peers_by_ip.erase(peer.address);
+      it = peers.erase(it);
+    }
+  }
+
+  // A client says MEOW only when it starts, so one that was forgotten returns
+  // with a handshake. The relay authenticates source, as it does for a MEOW.
+  Peer* returning_peer(const Key32& source, std::span<const std::uint8_t> packet) {
+    if (WireGuardPeerEngine::is_handshake_initiation(packet) &&
+        (!allow || allow(source))) {
+      return add_peer(source, {});
+    }
+    return nullptr;
+  }
+
   void send_ip(std::vector<std::uint8_t> packet) {
     if (packet.size() < 40U || (packet[0] >> 4U) != 6U) return;
     Ip6Address destination{};
@@ -164,6 +188,7 @@ struct TailcatServerDataPlane::Impl {
     for (const auto& [node, peer] : peers) {
       send_all(*peer, peer->wireguard.poll());
     }
+    forget_silent_peers();
   }
 
   bool handle_frame(DerpFrame frame) {
@@ -208,6 +233,7 @@ struct TailcatServerDataPlane::Impl {
     }
 
     auto* peer = peer_for(source);
+    if (peer == nullptr) peer = returning_peer(source, packet);
     if (peer == nullptr) return true;
     auto result = peer->wireguard.handle_packet(packet);
     if (!result.outbound.empty()) {

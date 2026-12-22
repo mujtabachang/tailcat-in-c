@@ -11,6 +11,7 @@ extern "C" {
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
+#include "lwip/udp.h"
 }
 
 #include <algorithm>
@@ -147,6 +148,9 @@ void configure_stream(const std::shared_ptr<LwipTcpStream::Impl>& stream) {
   tcp_sent(stream->pcb, stream_sent);
   tcp_err(stream->pcb, stream_error);
   tcp_poll(stream->pcb, stream_poll, 2);
+  // A peer that vanishes sends no FIN. After two quiet hours lwIP probes it, and
+  // drops the connection if nothing answers for about eleven minutes.
+  ip_set_option(stream->pcb, SOF_KEEPALIVE);
 }
 
 }  // namespace
@@ -400,6 +404,20 @@ void LwipStack::retransmit_now() {
       (void)tcp_output(pcb);
     }
   }
+}
+
+bool LwipStack::has_connection_to(const Ip6Address& remote) const noexcept {
+  const auto address = to_lwip(remote);
+  for (const auto* pcb = tcp_active_pcbs; pcb != nullptr; pcb = pcb->next) {
+    if (ip6_addr_eq(ip_2_ip6(&pcb->remote_ip), &address)) return true;
+  }
+  for (const auto* pcb = udp_pcbs; pcb != nullptr; pcb = pcb->next) {
+    if ((pcb->flags & UDP_FLAGS_CONNECTED) != 0U &&
+        ip6_addr_eq(ip_2_ip6(&pcb->remote_ip), &address)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace tailcat

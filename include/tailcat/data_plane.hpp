@@ -53,9 +53,16 @@ class TailcatClientDataPlane {
 // all clients; each authenticated DERP source gets an independent WireGuard
 // peer. Outbound lwIP IPv6 packets are routed back to the peer owning the
 // destination Tailcat synthetic IPv6 address.
+//
+// A peer that has been silent for kForgetPeerAfter and has no open connection
+// is forgotten. It can return at any time with a WireGuard handshake.
 class TailcatServerDataPlane {
  public:
   using AllowPeer = std::function<bool(const Key32&)>;
+
+  // Longer than a WireGuard key lasts, so that a forgotten peer has to start
+  // with a handshake rather than with data nobody can decrypt.
+  static constexpr std::chrono::minutes kForgetPeerAfter{10};
 
   TailcatServerDataPlane(DerpTransport& transport, NodeKeyPair identity,
                          std::optional<Key32> preshared_key = std::nullopt,

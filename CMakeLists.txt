@@ -298,7 +298,10 @@ if(TAILCAT_BUILD_TESTS)
 
     add_executable(tailcat_data_plane_tests tests/data_plane_test.cpp)
     target_link_libraries(tailcat_data_plane_tests PRIVATE tailcat_core)
+    add_executable(tailcat_server_peers_tests tests/server_peers_test.cpp)
+    target_link_libraries(tailcat_server_peers_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_data_plane COMMAND tailcat_data_plane_tests)
+    add_test(NAME tailcat_server_peers COMMAND tailcat_server_peers_tests)
 
     add_executable(tailcat_host_tcp_tests tests/host_tcp_test.cpp)
     target_link_libraries(tailcat_host_tcp_tests PRIVATE tailcat_core Threads::Threads)
@@ -340,7 +343,8 @@ if(TAILCAT_BUILD_TESTS)
       tailcat_rendezvous_tests
       tailcat_wireguard_tests tailcat_wireguard_derp_tests
       tailcat_wireguard_rekey_tests
-      tailcat_data_plane_tests tailcat_host_tcp_tests tailcat_ssh_command_tests
+      tailcat_data_plane_tests tailcat_server_peers_tests
+      tailcat_host_tcp_tests tailcat_ssh_command_tests
       tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
       tailcat_socks_command_tests tailcat_sftp_server_tests
       tailcat_bounded_io_tests tailcat_host_relay_tests)
