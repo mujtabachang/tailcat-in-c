@@ -20,7 +20,7 @@ network namespaces. Nothing reaches the real network.
   exit       like nat, and the server is an exit node: the client uses it to reach a
              third computer in the network of the server
   options    like nat, with the options of ping, serve, genkey and forward
-  services   like nat, with a server that runs commands
+  services   like nat, with servers that run commands, and the ways to use a proxy
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
@@ -166,6 +166,16 @@ def try_services():
     if cli == 'cpp':
         r = run(C, BIN[cli], me, 'ls', address)
         check('no files next to it', r.returncode == 1 and not r.stdout, r)
+
+    # One proxy, which reaches several servers by their addresses.
+    one = serve('one', '--', 'sh', '-c', 'cat; echo " one"')[1]
+    two = serve('two', '--', 'sh', '-c', 'cat; echo " two"')[1]
+    ask = [sys.executable, '-c', PROXY_USER]
+    code = 7 if cli == 'cpp' else 1  # The Go program does not pass on the code of the command.
+    r = run(C, BIN[cli], me, 'socks', one, *ask, 'server.tailcat', two, one, two, 'server.tailcat')
+    check('socks ADDRESS COMMAND', r.stdout == 'hi one\nhi two\nhi one\nhi two\nhi one\n' and r.returncode == code, r)
+    r = run(C, BIN[cli], me, 'socks', *ask, two, one, 'server.tailcat', '127.0.0.1')
+    check('socks COMMAND', r.stdout == 'hi two\nhi one\nrefused\nrefused\n' and r.returncode == code, r)
     return report()
 
 
@@ -280,6 +290,19 @@ def nat(name, public, lan, hard=False):
     ns(name, 'iptables', '-A', 'INPUT', '-i', wan, '-m', 'conntrack', '--ctstate', 'NEW', '-j', 'DROP')
 
 
+# Asks each host of its arguments through the proxy in its environment.
+PROXY_USER = '''
+import os, re, socket, sys
+host, port = re.fullmatch(r"socks5h://(.+):([0-9]+)", os.environ["all_proxy"]).groups()
+for name in sys.argv[1:]:
+    c = socket.create_connection((host, int(port)), 30); c.sendall(bytes([5, 1, 0])); assert c.recv(2) == bytes([5, 0])
+    c.sendall(bytes([5, 1, 0, 3, len(name)]) + name.encode() + bytes([0, 80]))
+    if (c.recv(300) + b"xx")[1] != 0: print("refused"); continue
+    c.sendall(b"hi"); c.shutdown(socket.SHUT_WR); got = b""
+    while d := c.recv(999): got += d
+    print(got.decode(), end="")
+sys.stdout.flush(); sys.exit(7)
+'''
 SERVICE = '''
 import socket, threading
 l = socket.create_server(("127.0.0.1", 9000))

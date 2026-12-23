@@ -90,13 +90,10 @@ class PendingAddress {
     }).detach();
   }
 
-  bool done() const {
+  // Nothing while the lookup runs. Throws if the host is unknown.
+  std::optional<Ip6Address> operator()() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    return state_->done;
-  }
-  // Nothing if the host is unknown. Call only once done.
-  std::optional<Ip6Address> address() const {
-    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->done && !state_->address) throw std::runtime_error("unknown host");
     return state_->address;
   }
 
@@ -116,13 +113,12 @@ constexpr std::size_t kMaxLookups = 32U;
 
 }  // namespace
 
-bool is_other_tailcat_address(std::string_view host) {
-  if (!host.starts_with("tc") || host.find('.') != std::string_view::npos) return false;
+std::optional<ConnInfo> parse_socks_tailcat_address(std::string_view host) {
+  if (!host.starts_with("tc") || host.find('.') != std::string_view::npos) return std::nullopt;
   try {
-    (void)parse_tailcat_addr(host);
-    return true;
+    return parse_tailcat_addr(host);
   } catch (const std::exception&) {
-    return false;  // An ordinary name that starts like one.
+    return std::nullopt;  // An ordinary name that starts like one.
   }
 }
 
@@ -187,19 +183,25 @@ struct SocksUdpRelay::Impl {
   struct Flow {
     std::shared_ptr<LwipUdpSocket> tunnel;  // Null until the target's address is known.
     std::uint16_t port = 0U;
-    std::optional<PendingAddress> lookup;
+    Pending address;      // Asked until then.
+    bool lookup = false;  // The address is being looked up.
     std::vector<Bytes> waiting;
   };
 
-  Ip6Address server;
+  std::optional<Ip6Address> server;
   std::string server_address;
+  ConnectOther connect_other;
   std::map<std::uint64_t, std::shared_ptr<SocksUdpAssociation>> associations;
   std::uint64_t next_id = 0U;
   UdpFlowTable<Key, Flow> flows;
   bool explained = false;
 
-  Impl(const Ip6Address& address, std::string name, UdpFlowLimits limits)
-      : server(address), server_address(std::move(name)), flows(limits) {}
+  Impl(std::optional<Ip6Address> address, std::string name, UdpFlowLimits limits,
+       ConnectOther connect)
+      : server(address),
+        server_address(std::move(name)),
+        connect_other(std::move(connect)),
+        flows(limits) {}
 
   void remove_closed() {
     for (auto it = associations.begin(); it != associations.end();) {
@@ -232,12 +234,11 @@ struct SocksUdpRelay::Impl {
   void send(std::uint64_t id, const HostUdpDatagram& datagram) {
     const auto request = parse_request(datagram.payload);
     if (!request || request->port == 0U) return;
-    if (!is_socks_server_name(request->host, server_address) &&
-        is_other_tailcat_address(request->host)) {
+    if (!server && !parse_socks_tailcat_address(request->host)) {
       // SOCKS5 has no way to tell the client.
       if (!explained) {
-        std::cerr << "# SOCKS5 UDP cannot reach other tailcat addresses; dropping datagrams for "
-                     "them\n";
+        std::cerr << "# SOCKS5 UDP without a server reaches only tailcat addresses; dropping "
+                     "datagrams for other hosts\n";
       }
       explained = true;
       return;
@@ -261,35 +262,40 @@ struct SocksUdpRelay::Impl {
   Flow open_flow(const UdpRequest& request) {
     Flow flow;
     flow.port = request.port;
-    if (is_socks_server_name(request.host, server_address)) {
-      flow.tunnel = LwipUdpSocket::connect(server, request.port);
+    if (server && is_socks_server_name(request.host, server_address)) {
+      flow.tunnel = LwipUdpSocket::connect(*server, request.port);
+    } else if (const auto other = parse_socks_tailcat_address(request.host)) {
+      if (!connect_other) throw std::runtime_error("other Tailcat servers are out of reach");
+      flow.address = connect_other(*other);
     } else if (const auto address = parse_exit_node_address(request.host)) {
       flow.tunnel = LwipUdpSocket::connect(*address, request.port);
     } else {
       std::size_t lookups = 0U;
       flows.visit_all([&](const Key&, const Flow& other) {
-        if (other.lookup && !other.lookup->done()) ++lookups;
+        if (other.lookup) ++lookups;
         return false;
       });
       if (lookups >= kMaxLookups) throw std::runtime_error("too many names to look up");
-      flow.lookup.emplace(request.host);
+      flow.address = PendingAddress(request.host);
+      flow.lookup = true;
     }
     return flow;
   }
 
-  void finish_lookups() {
+  void open_waiting_flows() {
     std::vector<Key> unknown;
     flows.visit_all([&](const Key& key, Flow& flow) {
-      if (!flow.lookup || !flow.lookup->done()) return false;
+      if (flow.tunnel || !flow.address) return false;
       try {
-        const auto address = flow.lookup->address();
-        if (!address) throw std::runtime_error("unknown host");
+        const auto address = flow.address();
+        if (!address) return false;
         flow.tunnel = LwipUdpSocket::connect(*address, flow.port);
       } catch (const std::exception&) {
         unknown.push_back(key);  // The next datagram tries again.
         return false;
       }
-      flow.lookup.reset();
+      flow.address = {};
+      flow.lookup = false;
       for (const auto& payload : std::exchange(flow.waiting, {})) {
         try {
           flow.tunnel->send(payload);
@@ -319,9 +325,10 @@ struct SocksUdpRelay::Impl {
   }
 };
 
-SocksUdpRelay::SocksUdpRelay(const Ip6Address& server, std::string server_address,
-                             UdpFlowLimits limits)
-    : impl_(std::make_unique<Impl>(server, std::move(server_address), limits)) {}
+SocksUdpRelay::SocksUdpRelay(std::optional<Ip6Address> server, std::string server_address,
+                             UdpFlowLimits limits, ConnectOther connect_other)
+    : impl_(std::make_unique<Impl>(server, std::move(server_address), limits,
+                                   std::move(connect_other))) {}
 SocksUdpRelay::~SocksUdpRelay() {
   for (const auto& [id, association] : impl_->associations) association->close();
 }
@@ -331,7 +338,7 @@ void SocksUdpRelay::add(std::shared_ptr<SocksUdpAssociation> association) {
 void SocksUdpRelay::poll() {
   impl_->remove_closed();
   impl_->to_tunnel();
-  impl_->finish_lookups();
+  impl_->open_waiting_flows();
   impl_->to_host();
   impl_->flows.expire();
 }

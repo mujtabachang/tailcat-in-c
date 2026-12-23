@@ -40,6 +40,24 @@ std::string windows_environment(const CommandEnvironment& extra);
 void prepare_child(int first) noexcept;
 #endif
 
+// A running command that uses the standard input, output and error of this process.
+class ForegroundCommand {
+ public:
+  // Starts argv[0], which must be a path. Throws if that fails. From then on, Ctrl-C
+  // ends only the command, not this process.
+  ForegroundCommand(const std::vector<std::string>& argv, const CommandEnvironment& extra);
+  ~ForegroundCommand();
+  ForegroundCommand(const ForegroundCommand&) = delete;
+  ForegroundCommand& operator=(const ForegroundCommand&) = delete;
+
+  // As CommandProcess::poll_exit().
+  std::optional<int> poll_exit();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // A running command whose standard input and output are pipes to this process. Its
 // standard error is that of this process. Nothing here waits for the command.
 class CommandProcess {

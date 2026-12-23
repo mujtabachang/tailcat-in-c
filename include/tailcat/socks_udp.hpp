@@ -5,13 +5,16 @@
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/host_udp.hpp"
 #include "tailcat/ip.hpp"
+#include "tailcat/protocol.hpp"
 #include "tailcat/udp_flow_table.hpp"
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -21,9 +24,8 @@ namespace tailcat {
 // own tc... address, or no name at all, as upstream.
 bool is_socks_server_name(std::string_view host, std::string_view server_address);
 
-// Whether a SOCKS5 host name is the address of some other Tailcat server, which this
-// proxy cannot reach yet.
-bool is_other_tailcat_address(std::string_view host);
+// The server that a SOCKS5 host name means if it is a Tailcat address.
+std::optional<ConnInfo> parse_socks_tailcat_address(std::string_view host);
 
 // One SOCKS5 client that asked for UDP ASSOCIATE. It lasts as long as the TCP
 // connection on which the client asked.
@@ -52,10 +54,18 @@ class SocksUdpAssociation {
 };
 
 // Carries the datagrams of all associations to one Tailcat server or, through it, to
-// other hosts, and the answers back. The Tailcat data plane must outlive this object.
+// other hosts, and to other Tailcat servers, and the answers back. The network stack must
+// outlive this object.
 class SocksUdpRelay {
  public:
-  SocksUdpRelay(const Ip6Address& server, std::string server_address, UdpFlowLimits limits = {});
+  // Returns an address once it is known and can be reached. Throws if it cannot.
+  using Pending = std::function<std::optional<Ip6Address>()>;
+  // Starts to connect to another server.
+  using ConnectOther = std::function<Pending(const ConnInfo&)>;
+
+  // Without a server, only other servers can be reached.
+  SocksUdpRelay(std::optional<Ip6Address> server, std::string server_address,
+                UdpFlowLimits limits = {}, ConnectOther connect_other = {});
   ~SocksUdpRelay();
   SocksUdpRelay(const SocksUdpRelay&) = delete;
   SocksUdpRelay& operator=(const SocksUdpRelay&) = delete;

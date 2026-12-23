@@ -201,16 +201,104 @@ class Handle {
       what + ": " + std::system_category().message(static_cast<int>(GetLastError())));
 }
 
+struct Process {
+  Handle handle;
+  std::optional<int> code;
+
+  // Both files must be inheritable. Standard error is ours.
+  void start(const std::vector<std::string>& argv, const CommandEnvironment& extra, HANDLE input,
+             HANDLE output);
+  std::optional<int> poll_exit();
+};
+
+// A copy of one of our standard files that a command can inherit. Not open if there is
+// no such file.
+void copy_standard_file(DWORD which, Handle& copy) {
+  const HANDLE own = GetStdHandle(which);
+  if (own == nullptr || own == INVALID_HANDLE_VALUE) return;
+  if (!DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), copy.out(), 0, TRUE,
+                       DUPLICATE_SAME_ACCESS)) {
+    *copy.out() = nullptr;
+  }
+}
+
+void Process::start(const std::vector<std::string>& argv, const CommandEnvironment& extra,
+                    HANDLE input, HANDLE output) {
+  Handle error_copy;
+  copy_standard_file(STD_ERROR_HANDLE, error_copy);
+  // Without this list, the command would keep all our connections open.
+  std::vector<HANDLE> passed_on;
+  for (const HANDLE file : {input, output, error_copy.get()}) {
+    if (file != nullptr) passed_on.push_back(file);
+  }
+  SIZE_T size = 0U;
+  (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::vector<std::uint8_t> storage(size);
+  auto* const attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
+    fail("cannot prepare the command");
+  }
+  STARTUPINFOEXA startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdInput = input;
+  startup.StartupInfo.hStdOutput = output;
+  startup.StartupInfo.hStdError = error_copy.get();
+  startup.lpAttributeList = attributes;
+  auto line = windows_command_line(argv);
+  auto environment = windows_environment(extra);
+  PROCESS_INFORMATION started{};
+  const bool ok =
+      (passed_on.empty() ||
+       UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                 passed_on.data(), passed_on.size() * sizeof(HANDLE), nullptr,
+                                 nullptr) != FALSE) &&
+      CreateProcessA(nullptr, line.data(), nullptr, nullptr, passed_on.empty() ? FALSE : TRUE,
+                     EXTENDED_STARTUPINFO_PRESENT, environment.data(), nullptr,
+                     &startup.StartupInfo, &started) != FALSE;
+  const DWORD error = GetLastError();
+  DeleteProcThreadAttributeList(attributes);
+  if (!ok) {
+    SetLastError(error);
+    fail("cannot start " + argv.front());
+  }
+  CloseHandle(started.hThread);
+  *handle.out() = started.hProcess;
+}
+
+std::optional<int> Process::poll_exit() {
+  if (code || WaitForSingleObject(handle.get(), 0) != WAIT_OBJECT_0) return code;
+  DWORD value = 1;
+  if (!GetExitCodeProcess(handle.get(), &value)) value = 1;
+  code = static_cast<int>(value);
+  return code;
+}
+
 }  // namespace
 
 struct CommandProcess::Impl {
   static constexpr DWORD kPipeSize = 64U * 1024U;
 
-  Handle process;
+  Process process;
   Handle input;
   Handle output;
-  std::optional<int> code;
 };
+
+struct ForegroundCommand::Impl {
+  Process process;
+};
+
+ForegroundCommand::ForegroundCommand(const std::vector<std::string>& argv,
+                                     const CommandEnvironment& extra)
+    : impl_(std::make_unique<Impl>()) {
+  Handle input;
+  Handle output;
+  copy_standard_file(STD_INPUT_HANDLE, input);
+  copy_standard_file(STD_OUTPUT_HANDLE, output);
+  impl_->process.start(argv, extra, input.get(), output.get());
+  // A handler of our own, because the other way to ignore Ctrl-C is inherited.
+  (void)SetConsoleCtrlHandler([](DWORD event) -> BOOL { return event == CTRL_C_EVENT; }, TRUE);
+}
 
 CommandProcess::CommandProcess(const std::vector<std::string>& argv,
                                const CommandEnvironment& extra)
@@ -220,7 +308,6 @@ CommandProcess::CommandProcess(const std::vector<std::string>& argv,
   inherited.bInheritHandle = TRUE;
   Handle child_input;
   Handle child_output;
-  Handle child_error;
   if (!CreatePipe(child_input.out(), impl_->input.out(), &inherited, Impl::kPipeSize) ||
       !CreatePipe(impl_->output.out(), child_output.out(), &inherited, Impl::kPipeSize)) {
     fail("cannot create a pipe");
@@ -232,46 +319,7 @@ CommandProcess::CommandProcess(const std::vector<std::string>& argv,
   if (!SetNamedPipeHandleState(impl_->input.get(), &mode, nullptr, nullptr)) {
     fail("cannot set up a pipe");
   }
-  const HANDLE own_error = GetStdHandle(STD_ERROR_HANDLE);
-  if (own_error != nullptr && own_error != INVALID_HANDLE_VALUE &&
-      !DuplicateHandle(GetCurrentProcess(), own_error, GetCurrentProcess(), child_error.out(), 0,
-                       TRUE, DUPLICATE_SAME_ACCESS)) {
-    *child_error.out() = nullptr;
-  }
-
-  // Without this list, the command would keep all our connections open.
-  std::vector<HANDLE> passed_on{child_input.get(), child_output.get()};
-  if (child_error.open()) passed_on.push_back(child_error.get());
-  SIZE_T size = 0U;
-  (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-  std::vector<std::uint8_t> storage(size);
-  auto* const attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-  if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
-    fail("cannot prepare the command");
-  }
-  STARTUPINFOEXA startup{};
-  startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-  startup.StartupInfo.hStdInput = child_input.get();
-  startup.StartupInfo.hStdOutput = child_output.get();
-  startup.StartupInfo.hStdError = child_error.get();
-  startup.lpAttributeList = attributes;
-  auto line = windows_command_line(argv);
-  auto environment = windows_environment(extra);
-  PROCESS_INFORMATION started{};
-  const bool ok =
-      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, passed_on.data(),
-                                passed_on.size() * sizeof(HANDLE), nullptr, nullptr) != FALSE &&
-      CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                     environment.data(), nullptr, &startup.StartupInfo, &started) != FALSE;
-  const DWORD error = GetLastError();
-  DeleteProcThreadAttributeList(attributes);
-  if (!ok) {
-    SetLastError(error);
-    fail("cannot start " + argv.front());
-  }
-  CloseHandle(started.hThread);
-  *impl_->process.out() = started.hProcess;
+  impl_->process.start(argv, extra, child_input.get(), child_output.get());
 }
 
 std::size_t CommandProcess::write_some(std::span<const std::uint8_t> data) {
@@ -309,16 +357,6 @@ std::vector<std::uint8_t> CommandProcess::read_some(std::size_t max_bytes) {
   }
   out.resize(count);
   return out;
-}
-
-std::optional<int> CommandProcess::poll_exit() {
-  if (impl_->code || WaitForSingleObject(impl_->process.get(), 0) != WAIT_OBJECT_0) {
-    return impl_->code;
-  }
-  DWORD code = 1;
-  if (!GetExitCodeProcess(impl_->process.get(), &code)) code = 1;
-  impl_->code = static_cast<int>(code);
-  return impl_->code;
 }
 
 #else
@@ -419,36 +457,30 @@ std::vector<char*> pointers(std::vector<std::string>& texts) {
 
 bool try_again(int error) { return error == EAGAIN || error == EWOULDBLOCK || error == EINTR; }
 
-}  // namespace
-
-struct CommandProcess::Impl {
+struct Process {
   pid_t pid = -1;
-  File input;
-  File output;
   std::optional<int> code;
+
+  // Standard error is ours.
+  void start(const std::vector<std::string>& argv, const CommandEnvironment& extra, int input,
+             int output);
+  std::optional<int> poll_exit();
 };
 
-CommandProcess::CommandProcess(const std::vector<std::string>& argv,
-                               const CommandEnvironment& extra)
-    : impl_(std::make_unique<Impl>()) {
+void Process::start(const std::vector<std::string>& argv, const CommandEnvironment& extra,
+                    int input, int output) {
   auto arguments = argv;
   auto environment = environment_with(extra);
   const auto argument_pointers = pointers(arguments);
   const auto environment_pointers = pointers(environment);
-  File child_input;
-  File child_output;
   File failure;
   File child_failure;
-  make_pipe(child_input, impl_->input);
-  make_pipe(impl_->output, child_output);
   make_pipe(failure, child_failure);
-  set_nonblocking(impl_->input);
-  set_nonblocking(impl_->output);
 
-  impl_->pid = fork();
-  if (impl_->pid < 0) throw std::system_error(errno, std::generic_category(), "fork");
-  if (impl_->pid == 0) {
-    if (dup2(child_input.get(), STDIN_FILENO) < 0 || dup2(child_output.get(), STDOUT_FILENO) < 0 ||
+  pid = fork();
+  if (pid < 0) throw std::system_error(errno, std::generic_category(), "fork");
+  if (pid == 0) {
+    if (dup2(input, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0 ||
         dup2(child_failure.get(), kFailureFd) < 0 ||
         fcntl(kFailureFd, F_SETFD, FD_CLOEXEC) < 0) {
       _exit(127);
@@ -467,10 +499,55 @@ CommandProcess::CommandProcess(const std::vector<std::string>& argv,
   } while (count < 0 && errno == EINTR);
   if (count == static_cast<ssize_t>(sizeof(error))) {
     int status = 0;
-    while (waitpid(impl_->pid, &status, 0) < 0 && errno == EINTR) {
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     throw std::system_error(error, std::generic_category(), "cannot start " + argv.front());
   }
+}
+
+std::optional<int> Process::poll_exit() {
+  if (code) return code;
+  int status = 0;
+  const auto result = waitpid(pid, &status, WNOHANG);
+  if (result == 0 || (result < 0 && errno == EINTR)) return std::nullopt;
+  if (result > 0 && WIFEXITED(status)) {
+    code = WEXITSTATUS(status);
+  } else {
+    code = result > 0 && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+  }
+  return code;
+}
+
+}  // namespace
+
+struct CommandProcess::Impl {
+  Process process;
+  File input;
+  File output;
+};
+
+struct ForegroundCommand::Impl {
+  Process process;
+};
+
+ForegroundCommand::ForegroundCommand(const std::vector<std::string>& argv,
+                                     const CommandEnvironment& extra)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->process.start(argv, extra, STDIN_FILENO, STDOUT_FILENO);
+  (void)std::signal(SIGINT, SIG_IGN);
+  (void)std::signal(SIGQUIT, SIG_IGN);
+}
+
+CommandProcess::CommandProcess(const std::vector<std::string>& argv,
+                               const CommandEnvironment& extra)
+    : impl_(std::make_unique<Impl>()) {
+  File child_input;
+  File child_output;
+  make_pipe(child_input, impl_->input);
+  make_pipe(impl_->output, child_output);
+  set_nonblocking(impl_->input);
+  set_nonblocking(impl_->output);
+  impl_->process.start(argv, extra, child_input.get(), child_output.get());
 }
 
 std::size_t CommandProcess::write_some(std::span<const std::uint8_t> data) {
@@ -490,22 +567,12 @@ std::vector<std::uint8_t> CommandProcess::read_some(std::size_t max_bytes) {
   return out;
 }
 
-std::optional<int> CommandProcess::poll_exit() {
-  if (impl_->code) return impl_->code;
-  int status = 0;
-  const auto result = waitpid(impl_->pid, &status, WNOHANG);
-  if (result == 0 || (result < 0 && errno == EINTR)) return std::nullopt;
-  if (result > 0 && WIFEXITED(status)) {
-    impl_->code = WEXITSTATUS(status);
-  } else {
-    impl_->code = result > 0 && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
-  }
-  return impl_->code;
-}
-
 #endif
 
+ForegroundCommand::~ForegroundCommand() = default;
+std::optional<int> ForegroundCommand::poll_exit() { return impl_->process.poll_exit(); }
 CommandProcess::~CommandProcess() = default;
+std::optional<int> CommandProcess::poll_exit() { return impl_->process.poll_exit(); }
 void CommandProcess::close_input() noexcept { impl_->input.close(); }
 bool CommandProcess::input_closed() const noexcept { return !impl_->input.open(); }
 void CommandProcess::close_output() noexcept { impl_->output.close(); }
