@@ -10,6 +10,7 @@
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/direct_transport.hpp"
 #include "tailcat/nearest_relay.hpp"
 #include "tailcat/embedded_ssh.hpp"
 #include "tailcat/extra_commands.hpp"
@@ -115,7 +116,8 @@ int run_client(std::string_view address_argument,
 
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
-  TailcatClientDataPlane data(derp, identity, std::move(info));
+  DirectTransport paths(derp, identity, direct_options(node, verbose));
+  TailcatClientDataPlane data(paths, identity, std::move(info));
   data.connect(15s);
   auto stream = data.dial(port);
 
@@ -302,7 +304,8 @@ int run_default_server(bool verbose, const std::string& key_name) {
   DerpHttpClient derp(server.node, server.identity, "tailcat");
   derp.connect();
   ReconnectingDerpTransport relay(derp, log_relay_change);
-  TailcatServerDataPlane data(relay, server.identity, server.psk);
+  DirectTransport paths(relay, server.identity, direct_options(server.node, verbose));
+  TailcatServerDataPlane data(paths, server.identity, server.psk);
   auto listener = data.listen(1U);
   log_server_address(server, verbose);
 
@@ -422,6 +425,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   DerpHttpClient derp(server.node, server.identity, "tailcat");
   derp.connect();
   ReconnectingDerpTransport relay(derp, log_relay_change);
+  DirectTransport paths(relay, server.identity, direct_options(server.node, verbose));
   TailcatServerDataPlane::AllowPeer allow;
   if (allow_keys) {
     const auto configured = *allow_keys;
@@ -429,7 +433,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
       return std::find(configured.begin(), configured.end(), peer) != configured.end();
     };
   }
-  TailcatServerDataPlane data(relay, server.identity, server.psk, std::move(allow));
+  TailcatServerDataPlane data(paths, server.identity, server.psk, std::move(allow));
   std::unique_ptr<EmbeddedSshServer> embedded_ssh;
   std::unique_ptr<ServedTcpPorts> forwarding;
   std::unique_ptr<ServedUdpPorts> udp_forwarding;

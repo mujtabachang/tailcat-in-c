@@ -27,6 +27,18 @@ struct HostUdpEndpoint {
 std::optional<HostUdpEndpoint> parse_host_udp_endpoint(const std::string& address, bool ipv6,
                                                        std::uint16_t port);
 
+// All addresses of a host, or none if the lookup fails. This can take long.
+std::vector<HostUdpEndpoint> resolve_host_udp(const std::string& host, std::uint16_t port);
+
+// Such as 192.0.2.1:80 or [2001:db8::1]:80.
+std::string host_udp_endpoint_text(const HostUdpEndpoint& endpoint);
+
+enum class UdpSend {
+  kSent,
+  kBusy,    // Too much is waiting to be sent. The datagram is lost.
+  kFailed,  // For example, there is no way to this address.
+};
+
 struct HostUdpDatagram {
   HostUdpEndpoint source;
   std::vector<std::uint8_t> payload;
@@ -52,12 +64,16 @@ class HostUdpSocket {
   std::uint16_t port() const noexcept { return local_endpoint().port; }
   bool send(std::span<const std::uint8_t> payload) noexcept;
   bool send_to(const HostUdpEndpoint& to, std::span<const std::uint8_t> payload) noexcept;
+  UdpSend try_send_to(const HostUdpEndpoint& to, std::span<const std::uint8_t> payload) noexcept;
   std::optional<HostUdpDatagram> receive();
 
   // Waits until one of the sockets has something to receive or the time is up.
   // Returns which ones do, in the same order.
   static std::vector<bool> wait_readable(std::span<HostUdpSocket* const> sockets,
                                          std::chrono::milliseconds timeout);
+
+  // For poll() and similar.
+  std::intptr_t native_handle() const noexcept;
 
  private:
   struct Impl;

@@ -1,0 +1,274 @@
+# Copyright (c) Tailscale Inc & contributors
+# SPDX-License-Identifier: BSD-3-Clause
+"""Direct paths between two computers on simulated networks (Linux, as root).
+
+Each scenario has a server, a client, NAT routers and a relay of its own, all in
+network namespaces. Nothing reaches the real network.
+
+  lab.py                          every scenario below, four at a time
+  lab.py SERVER CLIENT SCENARIO   one; SERVER and CLIENT are cpp or go
+
+  open       both have public addresses
+  nat        both are behind their own NAT
+  lan        both are on one local network behind the same NAT
+  hard       the client's NAT uses a random port for every destination
+  hardboth   both NATs do
+  cut        like nat, then UDP is blocked during a transfer
+  norelay    like nat, then the relay disappears once there is a direct path
+  firewall   like lan, but the computers in FIREWALLED (s, c or sc) block a pair of
+             ports for good if a packet arrives unrequested, as macOS does
+
+Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
+LOGS=1 always prints the logs.
+"""
+import concurrent.futures, json, os, re, subprocess, sys, tempfile, time
+
+ALL = """
+cpp cpp open
+cpp cpp nat
+cpp go nat
+go cpp nat
+cpp cpp lan
+cpp go lan
+go cpp lan
+cpp cpp hard
+cpp cpp hardboth
+cpp cpp cut
+cpp go cut
+go cpp cut
+cpp cpp norelay
+FIREWALLED=c cpp cpp firewall
+FIREWALLED=s cpp cpp firewall
+FIREWALLED=c go cpp firewall
+FIREWALLED=s cpp go firewall
+"""
+
+
+def run_all():
+    def one(line):
+        words = line.split()
+        env = dict(os.environ, **dict(w.split('=') for w in words if '=' in w))
+        r = subprocess.run([sys.executable, __file__, *(w for w in words if '=' not in w)],
+                           env=env, capture_output=True, text=True)
+        print(r.stdout + r.stderr, end='', flush=True)
+        return r.returncode == 0
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(one, ALL.split('\n')[1:-1]))
+    print(f'{sum(results)} of {len(results)} scenarios passed')
+    sys.exit(not all(results))
+
+
+if len(sys.argv) == 1:
+    run_all()
+srv, cli, scenario = sys.argv[1:4]
+BIN = {'cpp': os.environ['TAILCAT_CPP'], 'go': os.environ['TAILCAT_GO']}
+U = f'{os.getpid() % 10000}'
+RELAY, INET = '203.0.113.1', f'i{U}'
+FIREWALLED = os.environ.get('FIREWALLED', 'sc')
+W = tempfile.mkdtemp(prefix='lab.')
+spaces, procs = [], []
+tag = f'{scenario + (":" + FIREWALLED if scenario == "firewall" else ""):11} {srv:3} server, {cli:3} client'
+
+
+def sh(*args, check=True):
+    r = subprocess.run(args, capture_output=True, text=True)
+    if check and r.returncode:
+        raise SystemExit(f'FAIL {tag}: {" ".join(args)}: {r.stderr}')
+    return r.stdout
+
+
+def space(name):
+    sh('ip', 'netns', 'add', name)
+    spaces.append(name)
+    sh('ip', '-n', name, 'link', 'set', 'lo', 'up')
+
+
+def ns(name, *args, **kw):
+    return sh('ip', 'netns', 'exec', name, *args, **kw)
+
+
+def start(name, log, *args):
+    f = open(f'{W}/{log}', 'w')
+    p = subprocess.Popen(['ip', 'netns', 'exec', name, *args], stdout=f, stderr=f, stdin=subprocess.DEVNULL,
+                         env=dict(os.environ, HOME=f'{W}/{name}', XDG_CONFIG_HOME=f'{W}/{name}',
+                                  TS_DEBUG_USE_DERP_HTTP='true',
+                                  TAILCAT_DERPMAP_URL=f'http://{RELAY}:3340/derpmap.json'))
+    procs.append(p)
+    return p
+
+
+def read(log):
+    return open(f'{W}/{log}').read()
+
+
+def find(log, rx, seconds=30):
+    end = time.time() + seconds
+    while time.time() < end:
+        if m := re.search(rx, read(log)):
+            return m[1]
+        time.sleep(.05)
+    raise SystemExit(f'FAIL {tag}: {log}: no {rx!r} in\n{read(log)[-1500:]}')
+
+
+links = 0
+
+
+def plug(name, bridge_space, address, gateway=None):
+    """Connects a computer to the switch of a network."""
+    global links
+    links += 1
+    a, b = f'a{links}x{U}', f'b{links}x{U}'
+    sh('ip', 'link', 'add', a, 'type', 'veth', 'peer', 'name', b)
+    sh('ip', 'link', 'set', a, 'netns', name)
+    sh('ip', 'link', 'set', b, 'netns', bridge_space)
+    if 'br0' not in sh('ip', '-n', bridge_space, 'link', 'show'):
+        sh('ip', '-n', bridge_space, 'link', 'add', 'br0', 'type', 'bridge')
+        sh('ip', '-n', bridge_space, 'link', 'set', 'br0', 'up')
+    sh('ip', '-n', bridge_space, 'link', 'set', b, 'master', 'br0')
+    sh('ip', '-n', bridge_space, 'link', 'set', b, 'up')
+    sh('ip', '-n', name, 'addr', 'add', address, 'dev', a)
+    sh('ip', '-n', name, 'link', 'set', a, 'up')
+    if gateway:
+        sh('ip', '-n', name, 'route', 'add', 'default', 'via', gateway)
+    return a
+
+
+def nat(name, public, lan, hard=False):
+    space(name)
+    wan = plug(name, INET, f'{public}/24')
+    sh('ip', '-n', name, 'link', 'add', 'br0', 'type', 'bridge')
+    sh('ip', '-n', name, 'link', 'set', 'br0', 'up')
+    sh('ip', '-n', name, 'addr', 'add', f'{lan}/24', 'dev', 'br0')
+    if ns(name, 'cat', '/proc/sys/net/ipv4/ip_forward').strip() != '1':
+        ns(name, 'sysctl', '-qw', 'net.ipv4.ip_forward=1')
+    ns(name, 'iptables', '-t', 'nat', '-A', 'POSTROUTING', '-o', wan, '-j', 'MASQUERADE', *(['--random-fully'] if hard else []))
+    ns(name, 'iptables', '-A', 'FORWARD', '-i', wan, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT')
+    ns(name, 'iptables', '-A', 'FORWARD', '-i', wan, '-j', 'DROP')
+    ns(name, 'iptables', '-A', 'INPUT', '-i', wan, '-m', 'conntrack', '--ctstate', 'NEW', '-j', 'DROP')
+
+
+SERVICE = '''
+import socket, threading
+l = socket.create_server(("127.0.0.1", 9000))
+def one(c):
+    mode = c.recv(1)
+    if mode == b"d":
+        n = int(c.recv(20)); block = bytes(range(256)) * 256
+        while n: k = min(n, len(block)); c.sendall(block[:k]); n -= k
+    else:
+        while d := c.recv(4096): c.sendall(d)
+    c.close()
+while True: threading.Thread(target=one, args=(l.accept()[0],), daemon=True).start()
+'''
+USER = '''
+import socket, sys, time
+def connect():
+    for _ in range(100):
+        try: c = socket.create_connection(("127.0.0.1", 9001), 5); c.settimeout(40); return c
+        except OSError: time.sleep(.1)
+    raise SystemExit("no forward")
+def echo(c):
+    t = time.time(); c.sendall(b"x"); assert c.recv(10) == b"x"; return (time.time() - t) * 1000
+if sys.argv[1] == "echo":
+    c = connect(); c.sendall(b"e"); r = []
+    end = time.time() + float(sys.argv[2])
+    while time.time() < end: r.append(echo(c)); time.sleep(.1)
+    print(round(sorted(r)[len(r) // 2], 1), round(max(r)))
+else:
+    n = int(sys.argv[2]); c = connect(); c.sendall(b"d"); time.sleep(.05); c.sendall(str(n).encode())
+    t = time.time(); got = 0; ok = True; pause = 0; last = t
+    while d := c.recv(65536):
+        now = time.time(); pause = max(pause, now - last); last = now
+        ok &= d[0] == got % 256 and d[-1] == (got + len(d) - 1) % 256; got += len(d)
+    print("complete" if ok and got == n else f"WRONG {got}/{n}", f"{n / (time.time() - t) / 1e6:.1f} MB/s, longest pause {pause:.1f}s")
+'''
+FIREWALL = '''
+table inet fw {
+  set asked { type inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout 5m; }
+  set blocked { type inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout 5m; }
+  chain out {
+    type filter hook output priority 0;
+    ip daddr 10.0.0.0/8 udp sport . ip daddr . udp dport @blocked drop
+    ip daddr 10.0.0.0/8 add @asked { udp sport . ip daddr . udp dport }
+  }
+  chain in {
+    type filter hook input priority 0;
+    ip saddr 10.0.0.0/8 udp dport . ip saddr . udp sport @blocked drop
+    ip saddr 10.0.0.0/8 udp dport . ip saddr . udp sport @asked accept
+    ip saddr 10.0.0.0/8 meta l4proto udp add @blocked { udp dport . ip saddr . udp sport } drop
+  }
+}'''
+
+try:
+    space(INET)
+    R, S, C = f'r{U}', f's{U}', f'c{U}'
+    space(R)
+    dev = plug(R, INET, f'{RELAY}/24')
+    # The relay is slower, as in reality. Not every kernel can do this.
+    sh('tc', '-n', R, 'qdisc', 'add', 'dev', dev, 'root', 'netem', 'delay', '20ms', 'limit', '100000', check=False)
+    space(S)
+    space(C)
+    if scenario == 'open':
+        plug(S, INET, '203.0.113.20/24')
+        plug(C, INET, '203.0.113.30/24')
+    elif scenario in ('lan', 'firewall'):
+        nat(f'n{U}', '203.0.113.11', '10.1.0.1')
+        plug(S, f'n{U}', '10.1.0.2/24', '10.1.0.1')
+        plug(C, f'n{U}', '10.1.0.3/24', '10.1.0.1')
+    else:
+        nat(f'n{U}', '203.0.113.11', '10.1.0.1', hard=scenario == 'hardboth')
+        nat(f'm{U}', '203.0.113.12', '10.2.0.1', hard=scenario in ('hard', 'hardboth'))
+        plug(S, f'n{U}', '10.1.0.2/24', '10.1.0.1')
+        plug(C, f'm{U}', '10.2.0.2/24', '10.2.0.1')
+    if scenario == 'firewall':
+        for name in FIREWALLED:
+            ns(name + U, 'nft', FIREWALL)
+    json.dump({'Regions': {'900': {'RegionID': 900, 'RegionCode': 'lab', 'RegionName': 'Lab', 'Nodes': [
+        {'Name': '900a', 'RegionID': 900, 'HostName': RELAY, 'IPv4': RELAY, 'IPv6': 'none', 'DERPPort': 3340,
+         'STUNPort': 3478, 'InsecureForTests': True}]}}}, open(f'{W}/map.json', 'w'))
+    relay = start(R, 'relay', os.environ['LAB_RELAY'], RELAY, f'{W}/map.json')
+    start(S, 'service', 'python3', '-c', SERVICE)
+    time.sleep(.5)
+    start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', '9000')
+    address = find('server', r'(tc[\w-]{40,})')
+    start(C, 'client', BIN[cli], '--key=new', '--verbose', 'forward', address, '9001:9000')
+
+    def user(*args):
+        r = subprocess.run(['ip', 'netns', 'exec', C, 'python3', '-c', USER, *args], capture_output=True, text=True)
+        return r.stdout.strip() or 'FAIL ' + r.stderr.strip()[-200:]
+
+    def relayed():
+        return int(ns(R, 'cat', f'/sys/class/net/{dev}/statistics/rx_bytes'))
+
+    # Time to find a path, including the retries for the harder cases.
+    user('echo', '17' if scenario in ('firewall', 'hardboth', 'hard') else '7')
+    before = relayed()
+    size = 5_000_000
+    moved = user('down', str(size))
+    direct = relayed() - before < size // 10
+    if scenario == 'cut':
+        p = subprocess.Popen(['ip', 'netns', 'exec', C, 'python3', '-c', USER, 'down', '60000000'], stdout=subprocess.PIPE, text=True)
+        time.sleep(.5)
+        for router in 'nm':
+            ns(router + U, 'iptables', '-I', 'FORWARD', '-p', 'udp', '-j', 'DROP')
+        moved = 'cut: ' + p.communicate()[0].strip()
+    elif scenario == 'norelay':
+        relay.kill()
+        time.sleep(1)
+        moved = 'without relay: ' + user('down', '50000000') + ', round trip ' + user('echo', '8').split()[0] + ' ms'
+    want = scenario not in ('hardboth', 'hard')
+    alive = all(p.poll() is None for p in procs if p is not relay)
+    ok = direct == want and 'complete' in moved and 'FAIL' not in moved and alive
+    print(f'{"ok  " if ok else "FAIL"} {tag}: {"direct" if direct else "relay "}, {moved}{"" if alive else ", A PROGRAM ENDED"}', flush=True)
+    if not ok or os.environ.get('LOGS'):
+        for log, who in (('server', srv), ('client', cli)):
+            lines = [x for x in read(log).splitlines() if who == 'cpp' or re.search('disco|direct|endpoint', x)]
+            print(f'  -- {log}', *[re.sub(r'tc[\w-]{40,}', 'ADDR', x)[:180] for x in lines[-14:]], sep='\n     ')
+    sys.exit(not ok)
+finally:
+    for p in procs:
+        p.kill()
+    for p in procs:
+        p.wait()
+    for name in reversed(spaces):
+        sh('ip', 'netns', 'del', name, check=False)

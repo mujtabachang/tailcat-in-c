@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "tailcat/wireguard_engine.hpp"
+#include "tailcat/replay_window.hpp"
 #include "tailcat/wireguard_compat.h"
 
 extern "C" {
@@ -15,6 +16,7 @@ extern "C" {
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -115,6 +117,7 @@ struct WireGuardPeerEngine::Impl {
   std::optional<std::uint32_t> renewing_since;  // Set while a new key is wanted.
   std::deque<std::vector<std::uint8_t>> held;   // Waiting for a usable key.
   std::uint32_t last_heard = wireguard_sys_now();
+  std::map<std::uint32_t, ReplayWindow> replay_windows;  // By our index of the key.
 
   Impl(NodeKeyPair local_identity, Key32 peer_public,
        std::optional<Key32> preshared_key)
@@ -147,6 +150,15 @@ struct WireGuardPeerEngine::Impl {
 
   bool handshake_recent() const {
     return last_handshake && !wireguard_expired(*last_handshake, REKEY_TIMEOUT);
+  }
+
+  bool is_new(std::uint32_t receiver, std::uint64_t counter) {
+    if (!replay_windows.contains(receiver)) {
+      std::erase_if(replay_windows, [this](const auto& it) {
+        return get_peer_keypair_for_idx(peer, it.first) == nullptr;
+      });
+    }
+    return replay_windows[receiver].accept(counter);
   }
 
   static bool usable(const wireguard_keypair& keypair) {
@@ -301,7 +313,7 @@ struct WireGuardPeerEngine::Impl {
                                       encrypted_len, counter, keypair)) {
           return result;
         }
-        if (!wireguard_check_replay(keypair, counter)) return result;
+        if (!is_new(receiver, counter)) return result;
 
         const auto now = wireguard_sys_now();
         keypair->last_rx = now;

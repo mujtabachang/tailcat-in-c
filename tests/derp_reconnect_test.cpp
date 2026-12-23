@@ -8,6 +8,7 @@
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/host_tcp.hpp"
+#include "tailcat/host_udp.hpp"
 #include "tailcat/platform.hpp"
 
 #include <chrono>
@@ -15,7 +16,9 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,7 +79,7 @@ void test_recovers(
     // Dropped, like any packet sent while there is no relay.
     transport.send_packet(relay_key.public_key, {9, 9, 9});
     transport.send_pong({});
-    while (!client.connected()) require(!transport.receive_for(20ms), "unexpected frame");
+    while (transport.reconnects() == 0U) require(!transport.receive_for(20ms), "unexpected frame");
 
     transport.send_packet(relay_key.public_key, kHello);
     const auto frame = transport.receive_for(5s);
@@ -151,6 +154,67 @@ void test_send_after_close() {
   std::cerr << "send after close: ok\n";
 }
 
+// Direct paths use other sockets while the relay is quiet, gone, or stuck.
+void test_other_sockets() {
+  using Clock = std::chrono::steady_clock;
+  const auto relay_key = tailcat::generate_node_key();
+  const auto client_key = tailcat::generate_node_key();
+  auto listener = tailcat::HostTcpListener::listen("127.0.0.1", 0U);
+  std::promise<void> close_first;
+  std::thread relay([&] {
+    {
+      const auto stream = listener.accept();
+      RelayConnection connection(*stream);
+      connection.handshake(relay_key, client_key.public_key);
+      close_first.get_future().wait();
+    }
+    const auto stuck = listener.accept();
+    while (!stuck->read_some().empty()) {
+    }
+  });
+  tailcat::DerpNode node;
+  node.host_name = "127.0.0.1";
+  node.derp_port = listener.port();
+  node.insecure_for_tests = true;
+  std::string log;
+  {
+    tailcat::DerpHttpClient client(node, client_key, "test", {.handshake = 1000ms});
+    client.connect();
+    tailcat::ReconnectingDerpTransport transport(
+        client, [&log](const std::string& message) { log += message + '\n'; });
+    const std::shared_ptr<tailcat::HostUdpSocket> socket =
+        tailcat::HostUdpSocket::bind("127.0.0.1", 0U);
+    tailcat::HostUdpEndpoint self;
+    self.address = {127, 0, 0, 1};
+    self.port = socket->port();
+    transport.also_wait_for({socket});
+
+    auto started = Clock::now();
+    std::thread sender([&] {
+      std::this_thread::sleep_for(100ms);
+      (void)socket->send_to(self, std::vector<std::uint8_t>{1});
+    });
+    require(!transport.receive_for(5s), "unexpected frame");
+    require(Clock::now() - started < 2s, "a datagram did not end the wait");
+    sender.join();
+    require(socket->receive().has_value(), "the datagram is missing");
+    started = Clock::now();
+    require(!transport.receive_for(100ms), "unexpected frame");
+    require(Clock::now() - started >= 100ms, "waited too short without a datagram");
+
+    // The next attempt hangs for a second. Calls must not take that long.
+    close_first.set_value();
+    while (log.find("cannot reach the relay yet") == std::string::npos) {
+      started = Clock::now();
+      require(!transport.receive_for(20ms), "unexpected frame");
+      require(Clock::now() - started < 500ms, "an attempt to connect blocked the caller");
+    }
+    transport.also_wait_for({});
+  }
+  relay.join();
+  std::cerr << "other sockets: ok\n";
+}
+
 }  // namespace
 
 int main() try {
@@ -187,6 +251,7 @@ int main() try {
   });
   test_backs_off();
   test_send_after_close();
+  test_other_sockets();
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "derp_reconnect_test: " << e.what() << '\n';

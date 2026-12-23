@@ -39,6 +39,8 @@ void TailcatClientDataPlane::connect(std::chrono::milliseconds timeout) {
   if (timeout.count() <= 0) {
     throw std::invalid_argument("Tailcat client connect timeout must be positive");
   }
+  transport_.add_peer(server_info_.server_public,
+                      server_info_.server_disco_public.value_or(Key32{}));
   const auto disco = derive_disco_key(identity_.private_key);
   (void)rendezvous_client(transport_, identity_, disco.public_key,
                           server_info_.server_public, timeout);
@@ -126,6 +128,7 @@ struct TailcatServerDataPlane::Impl {
   }
 
   Peer* add_peer(const Key32& node, const Key32& disco) {
+    transport.add_peer(node, disco);
     if (auto* existing = peer_for(node)) {
       existing->disco_public = disco;
       return existing;
@@ -146,6 +149,7 @@ struct TailcatServerDataPlane::Impl {
         continue;
       }
       peers_by_ip.erase(peer.address);
+      transport.remove_peer(peer.node_public);
       it = peers.erase(it);
     }
   }

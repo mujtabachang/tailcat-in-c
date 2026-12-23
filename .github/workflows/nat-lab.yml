@@ -1,0 +1,67 @@
+name: nat-lab
+
+# Direct paths through simulated NATs and firewalls. See tests/nat_lab/lab.py.
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/nat_lab/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - ".github/workflows/nat-lab.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nat-lab-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_TAILCAT_SHA: b9491c13c63925af4119aca70bd21b1691ff3d5b # v0.8.0
+
+jobs:
+  nat-lab:
+    name: Direct paths through NAT
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Build native C++ Tailcat
+        run: |
+          cmake --preset linux
+          cmake --build --preset linux --target tailcat
+
+      - name: Checkout upstream Go Tailcat
+        uses: actions/checkout@v4
+        with:
+          repository: tailscale/tailcat
+          ref: ${{ env.UPSTREAM_TAILCAT_SHA }}
+          path: upstream-go
+
+      - name: Install pinned Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: upstream-go/go.mod
+          cache-dependency-path: upstream-go/go.sum
+
+      - name: Build upstream Go Tailcat and the relay
+        run: |
+          mkdir -p upstream-go/cmd/labrelay
+          cp tests/nat_lab/relay.go upstream-go/cmd/labrelay/main.go
+          cd upstream-go
+          CGO_ENABLED=0 go build -o ../go-tailcat ./cmd/tailcat
+          CGO_ENABLED=0 go build -o ../lab-relay ./cmd/labrelay
+
+      - name: Run all scenarios
+        run: |
+          sudo apt-get install -y --no-install-recommends nftables
+          sudo env TAILCAT_CPP="$PWD/build/linux/tailcat" TAILCAT_GO="$PWD/go-tailcat" \
+            LAB_RELAY="$PWD/lab-relay" python3 tests/nat_lab/lab.py

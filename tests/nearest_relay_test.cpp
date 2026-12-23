@@ -6,6 +6,7 @@
 #include "tailcat/crypto.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/nearest_relay.hpp"
+#include "tailcat/stun.hpp"
 #include "tailcat/platform.hpp"
 
 #ifdef _WIN32

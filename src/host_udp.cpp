@@ -57,6 +57,15 @@ bool set_nonblocking(NativeSocket socket) noexcept {
 }
 #endif
 
+// macOS reports a full queue of the network interface as ENOBUFS.
+bool send_queue_full(int error) noexcept {
+#ifdef _WIN32
+  return would_block(error) || error == WSAENOBUFS;
+#else
+  return would_block(error) || error == ENOBUFS;
+#endif
+}
+
 NativeSocket new_socket(int family) noexcept {
   const auto socket = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
   if (socket == kInvalidSocket) return socket;
@@ -155,7 +164,8 @@ struct HostUdpSocket::Impl {
 
   // A connected socket reports here that an earlier datagram found no service,
   // and then does not send this one. Asking again does.
-  bool send(const sockaddr* to, socklen_t to_size, std::span<const std::uint8_t> data) noexcept {
+  UdpSend send(const sockaddr* to, socklen_t to_size,
+               std::span<const std::uint8_t> data) noexcept {
     for (int attempt = 0; attempt < 2; ++attempt) {
       const auto* bytes = reinterpret_cast<const char*>(data.data());
 #ifdef _WIN32
@@ -165,10 +175,10 @@ struct HostUdpSocket::Impl {
 #endif
       const auto sent = to == nullptr ? ::send(socket, bytes, size, 0)
                                       : ::sendto(socket, bytes, size, 0, to, to_size);
-      if (sent >= 0) return true;
-      if (would_block(last_error())) return false;
+      if (sent >= 0) return UdpSend::kSent;
+      if (send_queue_full(last_error())) return UdpSend::kBusy;
     }
-    return false;
+    return UdpSend::kFailed;
   }
 
   NativeSocket socket;
@@ -183,6 +193,34 @@ std::optional<HostUdpEndpoint> parse_host_udp_endpoint(const std::string& addres
     return std::nullopt;
   }
   return out;
+}
+
+std::vector<HostUdpEndpoint> resolve_host_udp(const std::string& host, std::uint16_t port) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_protocol = IPPROTO_UDP;
+  addrinfo* addresses = nullptr;
+  std::vector<HostUdpEndpoint> out;
+  if (::getaddrinfo(host.c_str(), nullptr, &hints, &addresses) != 0) return out;
+  for (const auto* it = addresses; it != nullptr; it = it->ai_next) {
+    if (it->ai_family != AF_INET && it->ai_family != AF_INET6) continue;
+    sockaddr_storage address{};
+    std::memcpy(&address, it->ai_addr,
+                std::min(sizeof(address), static_cast<std::size_t>(it->ai_addrlen)));
+    out.push_back(from_native(address));
+    out.back().port = port;
+  }
+  ::freeaddrinfo(addresses);
+  return out;
+}
+
+std::string host_udp_endpoint_text(const HostUdpEndpoint& endpoint) {
+  std::array<char, INET6_ADDRSTRLEN> text{};
+  (void)::inet_ntop(endpoint.ipv6 ? AF_INET6 : AF_INET, endpoint.address.data(), text.data(),
+                    static_cast<socklen_t>(text.size()));
+  const std::string address(text.data());
+  return (endpoint.ipv6 ? "[" + address + "]" : address) + ":" + std::to_string(endpoint.port);
 }
 
 HostUdpSocket::HostUdpSocket(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -219,14 +257,23 @@ HostUdpEndpoint HostUdpSocket::local_endpoint() const noexcept {
 }
 
 bool HostUdpSocket::send(std::span<const std::uint8_t> payload) noexcept {
-  return impl_->send(nullptr, 0, payload);
+  return impl_->send(nullptr, 0, payload) == UdpSend::kSent;
 }
 
 bool HostUdpSocket::send_to(const HostUdpEndpoint& to,
                             std::span<const std::uint8_t> payload) noexcept {
+  return try_send_to(to, payload) == UdpSend::kSent;
+}
+
+UdpSend HostUdpSocket::try_send_to(const HostUdpEndpoint& to,
+                                   std::span<const std::uint8_t> payload) noexcept {
   sockaddr_storage address;
   const auto size = to_native(to, address);
   return impl_->send(reinterpret_cast<const sockaddr*>(&address), size, payload);
+}
+
+std::intptr_t HostUdpSocket::native_handle() const noexcept {
+  return static_cast<std::intptr_t>(impl_->socket);
 }
 
 std::optional<HostUdpDatagram> HostUdpSocket::receive() {
