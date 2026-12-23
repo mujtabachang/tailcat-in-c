@@ -146,7 +146,8 @@ def try_options():
     r = run(C, BIN[cli], me, 'ping', '--until-direct', '--timeout=20s', address)
     lines = r.stdout.split('\n')[:-1]
     check('ping --until-direct', r.returncode == 0 and all(map(line.fullmatch, lines)) and '203.0' in lines[-1], r)
-    r = run(C, BIN[cli], '--key=new', 'ping', '--timeout=2s', address)
+    # The Go client needs two seconds on GitHub's computers before it says anything.
+    r = run(C, BIN[cli], '--key=new', 'ping', '--timeout=8s', address)
     check('ping of a stranger', r.returncode == 1 and not r.stdout, r)
     r = run(C, BIN[cli], me, address, '9', data='x')
     check('a closed port', r.returncode == 1, r)

@@ -90,7 +90,11 @@ class FakeStun {
       if (stop_ || n < 20) continue;
       ++requests_;
       if (mode_ == Mode::silent) continue;
-      std::this_thread::sleep_for(delay_);
+      // Windows can wake a thread a little early.
+      const auto answer_at = std::chrono::steady_clock::now() + delay_;
+      while (std::chrono::steady_clock::now() < answer_at) {
+        std::this_thread::sleep_until(answer_at);
+      }
       packet[0] = 0x01U;
       packet[1] = 0x01U;
       packet[2] = packet[3] = 0U;
