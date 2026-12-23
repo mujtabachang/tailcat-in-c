@@ -32,6 +32,8 @@ class TailcatClientDataPlane {
 
   void connect(std::chrono::milliseconds timeout = std::chrono::seconds(15));
   std::shared_ptr<LwipTcpStream> dial(std::uint16_t port);
+  // Reaches another address through the server, which must be an exit node.
+  std::shared_ptr<LwipTcpStream> dial(const Ip6Address& address, std::uint16_t port);
   std::shared_ptr<LwipUdpSocket> dial_udp(std::uint16_t port);
   bool pump_for(std::chrono::milliseconds timeout);
 
@@ -73,7 +75,7 @@ class TailcatServerDataPlane {
 
   std::shared_ptr<LwipTcpListener> listen(std::uint16_t port);
   // See LwipStack::listen_where().
-  std::shared_ptr<LwipTcpListener> listen_where(std::function<bool(std::uint16_t)> accepts);
+  std::shared_ptr<LwipTcpListener> listen_where(LwipStack::AcceptsPort accepts);
   std::shared_ptr<LwipUdpSocket> bind_udp(std::uint16_t port);
   bool pump_for(std::chrono::milliseconds timeout);
 

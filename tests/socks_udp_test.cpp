@@ -4,11 +4,14 @@
 // A SOCKS5 client sends UDP through the proxy to services of a server.
 // One network stack plays both ends: what it sends comes back to it.
 
+#include "tailcat/crypto.hpp"
+#include "tailcat/exit_node.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/host_udp.hpp"
 #include "tailcat/ip.hpp"
 #include "tailcat/lwip_stack.hpp"
 #include "tailcat/platform.hpp"
+#include "tailcat/protocol.hpp"
 #include "tailcat/socks_udp.hpp"
 #include "tailcat/udp_forward.hpp"
 
@@ -84,7 +87,9 @@ class Proxy {
         stack_(kAddress, [this](Bytes packet) { packets_.push_back(std::move(packet)); }),
         served_(std::map<std::uint16_t, tailcat::HostTarget>{
             {port(0), {"127.0.0.1", port(0), {}}}, {port(1), {"127.0.0.1", port(1), {}}}}),
-        relay_(kAddress, "tcADDRESS", limits) {}
+        relay_(kAddress, "tcADDRESS", limits) {
+    stack_.accept_all_destinations();
+  }
 
   std::uint16_t port(std::size_t service) const { return services_.at(service)->port(); }
   tailcat::SocksUdpRelay& relay() { return relay_; }
@@ -117,6 +122,7 @@ class Proxy {
     relay_.poll();
     deliver();
     served_.poll();
+    exit_node_.poll();
     deliver();
     for (std::size_t i = 0; i < services_.size(); ++i) {
       while (const auto datagram = services_[i]->receive()) {
@@ -153,6 +159,7 @@ class Proxy {
   std::deque<Bytes> packets_;
   tailcat::LwipStack stack_;
   tailcat::ServedUdpPorts served_;
+  tailcat::ExitNodeUdp exit_node_;
   tailcat::SocksUdpRelay relay_;
 };
 
@@ -163,6 +170,14 @@ void test_names() {
   for (const char* name : {"server.tailcat.", "server", "TCaddress", "example.com", "127.0.0.1"}) {
     require(!tailcat::is_socks_server_name(name, "tcADDRESS"), std::string("accepted ") + name);
   }
+}
+
+// The address of a server that the proxy is not connected to.
+std::string other_server() {
+  tailcat::ConnInfo info;
+  info.server_public = tailcat::generate_node_key().public_key;
+  info.region_id = 1;
+  return tailcat::encode_tailcat_addr(info);
 }
 
 void test_answers_name_their_target() {
@@ -189,6 +204,30 @@ void test_answers_name_their_target() {
           "lost a large datagram");
 }
 
+void test_exit_node() {
+  Proxy proxy;
+  const auto client = proxy.associate();
+  const auto program = client->program();
+  const auto ipv4 = Bytes{0U, 0U, 0U, 1U, 127U, 0U, 0U, 1U} + port_bytes(proxy.port(0));
+  require(proxy.ask(*program, ipv4 + bytes("x")) == ipv4 + bytes("service 0: x"),
+          "no answer from an IPv4 address");
+  // The same address, as programs that only know IPv6 write it.
+  const auto mapped = Bytes{0U, 0U, 0U, 4U} + Bytes(10U, 0U) +
+                      Bytes{255U, 255U, 127U, 0U, 0U, 1U} + port_bytes(proxy.port(1));
+  require(proxy.ask(*program, mapped + bytes("x")) == mapped + bytes("service 1: x"),
+          "no answer from an IPv4 address inside IPv6");
+  const auto name = header("localhost", proxy.port(0));
+  require(proxy.ask(*program, name + bytes("x")) == name + bytes("service 0: x"),
+          "no answer from a host name");
+  require(proxy.ask(*program, name + bytes("y")) == name + bytes("service 0: y"),
+          "no second answer from a host name");
+  require(proxy.relay().flow_count() == 3U, "expected one flow for each target");
+  require(!tailcat::is_other_tailcat_address("tcp.example") &&
+              !tailcat::is_other_tailcat_address("tcwhatever") &&
+              tailcat::is_other_tailcat_address(other_server()),
+          "other tailcat addresses");
+}
+
 void test_bad_datagrams_are_dropped() {
   Proxy proxy;
   const auto client = proxy.associate();
@@ -209,9 +248,7 @@ void test_bad_datagrams_are_dropped() {
       reserved + bytes("x"),
       Bytes{0U, 0U, 0U, 9U} + port + bytes("xxxxxxxx"),
       header(kServer, 0U) + bytes("x"),
-      header("example.com", proxy.port(0)) + bytes("x"),
-      Bytes{0U, 0U, 0U, 1U, 127U, 0U, 0U, 1U} + port + bytes("x"),
-      Bytes{0U, 0U, 0U, 4U} + Bytes(16U, 0U) + port + bytes("x"),
+      header(other_server(), proxy.port(0)) + bytes("x"),
   };
   for (std::size_t i = 0; i < bad.size(); ++i) {
     require(!proxy.ask(*program, bad[i], 20ms), "an answer to bad datagram " + std::to_string(i));
@@ -292,6 +329,7 @@ int main() {
   const std::vector<std::pair<const char*, void (*)()>> tests = {
       {"names", test_names},
       {"answers name their target", test_answers_name_their_target},
+      {"exit node", test_exit_node},
       {"bad datagrams are dropped", test_bad_datagrams_are_dropped},
       {"only the client may send", test_only_the_client_may_send},
       {"TCP connection ends association", test_tcp_connection_ends_association},
@@ -301,6 +339,7 @@ int main() {
   const char* current = "start";
   try {
     tailcat::initialize_platform();
+    tailcat::initialize_crypto();
     for (const auto& [name, test] : tests) {
       current = name;
       test();

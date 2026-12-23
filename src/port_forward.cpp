@@ -24,14 +24,14 @@ struct ServedTcpPorts::Impl {
   };
 
   std::shared_ptr<LwipTcpListener> listener;
-  TargetForPort target_for_port;
+  ChooseTarget choose_target;
   bool log_failures;
   std::vector<std::unique_ptr<Connection>> connections;
 
   void accept_new() {
     while (auto tunnel = listener->accept()) {
       try {
-        const auto target = target_for_port(tunnel->local_port());
+        const auto target = choose_target(tunnel->local_address(), tunnel->local_port());
         connections.push_back(std::make_unique<Connection>(
             Connection{tunnel, target, PendingHostStream(target), nullptr}));
       } catch (const std::exception&) {
@@ -66,9 +66,9 @@ struct ServedTcpPorts::Impl {
 };
 
 ServedTcpPorts::ServedTcpPorts(std::shared_ptr<LwipTcpListener> listener,
-                               TargetForPort target_for_port, bool log_failures)
+                               ChooseTarget choose_target, bool log_failures)
     : impl_(std::make_unique<Impl>(
-          Impl{std::move(listener), std::move(target_for_port), log_failures, {}})) {}
+          Impl{std::move(listener), std::move(choose_target), log_failures, {}})) {}
 
 ServedTcpPorts::~ServedTcpPorts() = default;
 

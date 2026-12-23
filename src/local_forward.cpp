@@ -98,7 +98,9 @@ struct LocalTcpForwarder::Impl {
         auto host = std::move(accepted.front());
         accepted.pop_front();
         try {
-          auto tunnel = data.dial(listening.mapping.remote_port);
+          const auto& mapping = listening.mapping;
+          auto tunnel = data.dial(mapping.remote_address.value_or(data.server_address()),
+                                  mapping.remote_port);
           connections.push_back(
               std::make_unique<HostRelay>(host, std::move(tunnel)));
         } catch (...) {

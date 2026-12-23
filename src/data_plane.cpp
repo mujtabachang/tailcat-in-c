@@ -48,10 +48,15 @@ void TailcatClientDataPlane::connect(std::chrono::milliseconds timeout) {
 }
 
 std::shared_ptr<LwipTcpStream> TailcatClientDataPlane::dial(std::uint16_t port) {
+  return dial(server_address_, port);
+}
+
+std::shared_ptr<LwipTcpStream> TailcatClientDataPlane::dial(const Ip6Address& address,
+                                                            std::uint16_t port) {
   if (!wireguard_.session_established()) {
     throw std::runtime_error("Tailcat WireGuard session is not established");
   }
-  return stack_.connect(server_address_, port);
+  return stack_.connect(address, port);
 }
 
 std::shared_ptr<LwipUdpSocket> TailcatClientDataPlane::dial_udp(
@@ -120,7 +125,10 @@ struct TailcatServerDataPlane::Impl {
         local(tailcat_ip_for_node(identity.public_key)),
         stack(local, [this](std::vector<std::uint8_t> packet) {
           send_ip(std::move(packet));
-        }) {}
+        }) {
+    // Even without an exit node, so that its clients hear at once that there is none.
+    stack.accept_all_destinations();
+  }
 
   Peer* peer_for(const Key32& node) noexcept {
     const auto it = peers.find(node);
@@ -162,6 +170,12 @@ struct TailcatServerDataPlane::Impl {
       return add_peer(source, {});
     }
     return nullptr;
+  }
+
+  // A client may use only its own address, or else it could speak for others.
+  static bool sent_by(const Peer& peer, std::span<const std::uint8_t> packet) {
+    return packet.size() >= 40U && (packet[0] >> 4U) == 6U &&
+           std::equal(peer.address.begin(), peer.address.end(), packet.begin() + 8);
   }
 
   void send_ip(std::vector<std::uint8_t> packet) {
@@ -244,7 +258,7 @@ struct TailcatServerDataPlane::Impl {
       transport.send_packet(source, result.outbound);
     }
     send_all(*peer, peer->wireguard.poll());
-    if (result.plaintext_ip) {
+    if (result.plaintext_ip && sent_by(*peer, *result.plaintext_ip)) {
       stack.input_ip(*result.plaintext_ip);
     }
     return true;
@@ -264,7 +278,7 @@ std::shared_ptr<LwipTcpListener> TailcatServerDataPlane::listen(std::uint16_t po
 }
 
 std::shared_ptr<LwipTcpListener> TailcatServerDataPlane::listen_where(
-    std::function<bool(std::uint16_t)> accepts) {
+    LwipStack::AcceptsPort accepts) {
   return impl_->stack.listen_where(std::move(accepts));
 }
 

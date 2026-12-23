@@ -75,6 +75,14 @@ void test_ports() {
   const auto services = parse({"ssh,files", "80"});
   require(services.services.contains("ssh") && services.services.contains("files"), "services");
   require(!parse({"ssh"}).serves_tcp(), "services are not ports");
+
+  const auto exit_node = parse({"exit-node", "8080:db.lan:80"});
+  require(exit_node.exit_node() && !list.exit_node(), "the exit node service");
+  require(exit_node.serves_tcp() && exit_node.serves_tcp(9U) &&
+              exit_node.tcp_target(9U) == HostTarget{"localhost", 9U, {}},
+          "an exit node serves all ports of localhost");
+  require(exit_node.tcp_target(8080U) == HostTarget{"db.lan", 80U, {}},
+          "a mapping keeps its target");
 }
 
 // The cases of upstream's TestParsePortSetTargets.
@@ -147,7 +155,8 @@ void test_errors() {
   for (const auto* argument : {"run/a.sock", "", "80,", "http", "80-", "-80", "80/sctp", "+80"}) {
     fails(argument, "is not a port");
   }
-  fails("exit-node", "not supported yet");
+  fails("exec", "not supported yet");
+  fails("exit-node,/a.sock", "exit-node service");
   fails("53:/run/a.sock,1-300/udp", "more than 256 UDP ports");
   fails("53:dns.example:53/udp", "numeric address");
   fails("53:unix:a.sock/udp,unix:", "no Unix socket path");
@@ -164,6 +173,9 @@ void test_description() {
               std::vector<std::string>{"1-65535 -> localhost"},
           "description of all ports");
   require(tailcat::describe_served_tcp(parse({"ssh"})).empty(), "no ports");
+  require(tailcat::describe_served_tcp(parse({"exit-node", "80:81"})) ==
+              std::vector<std::string>{"80 -> localhost:81", "all other ports -> localhost"},
+          "description of an exit node");
 }
 
 void test_localhost() {
@@ -239,7 +251,7 @@ class Tunnel {
 void test_listening_on_many_ports() {
   Tunnel tunnel;
   auto many = tunnel.stack.listen_where(
-      [](std::uint16_t port) { return port == 22U || port >= 1000U; });
+      [](const auto&, std::uint16_t port) { return port == 22U || port >= 1000U; });
   const auto own = tunnel.stack.listen(22U);
   std::vector<std::shared_ptr<tailcat::LwipTcpStream>> clients;
   // More ports than the stack can have listeners.
@@ -276,7 +288,7 @@ void test_listening_on_many_ports() {
   require(tunnel.refused(999U) && tunnel.refused(1U), "ports outside the filter");
   bool second = true;
   try {
-    (void)tunnel.stack.listen_where([](std::uint16_t) { return true; });
+    (void)tunnel.stack.listen_where([](const auto&, std::uint16_t) { return true; });
   } catch (const std::runtime_error&) {
     second = false;
   }
@@ -284,7 +296,7 @@ void test_listening_on_many_ports() {
   many->close();
   require(tunnel.refused(1000U), "a closed listener accepts nothing");
   many.reset();
-  many = tunnel.stack.listen_where([](std::uint16_t) { return true; });
+  many = tunnel.stack.listen_where([](const auto&, std::uint16_t) { return true; });
   require(!tunnel.refused(1U), "a new listener after the old one");
 }
 
@@ -315,8 +327,9 @@ class Service {
 
 void serve(Tunnel& tunnel, const ServeSpec& spec) {
   tunnel.served = std::make_unique<tailcat::ServedTcpPorts>(
-      tunnel.stack.listen_where([&spec](std::uint16_t port) { return spec.serves_tcp(port); }),
-      [&spec](std::uint16_t port) { return spec.tcp_target(port); });
+      tunnel.stack.listen_where(
+          [&spec](const auto&, std::uint16_t port) { return spec.serves_tcp(port); }),
+      [&spec](const auto&, std::uint16_t port) { return spec.tcp_target(port); });
 }
 
 bool has_ipv6_loopback() {

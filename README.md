@@ -20,16 +20,16 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
 | Upstream Go interoperability | ✅ | Live Go client→C++ server and C++ client→Go server tests against a pinned upstream revision |
 | Pipe/listen/connect | ✅ | Binary-safe stdin/stdout transport |
-| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec`, `perf`, `exit-node` and several options remain |
+| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec`, `perf` and several options remain |
 | `ping`, `parse`, `resolve` | ✅ | Native implementations |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
-| SOCKS5 | 🟡 | TCP CONNECT and UDP ASSOCIATE to a fixed Tailcat server work; other `tc...` addresses and exit-node destinations remain |
+| SOCKS5 | 🟡 | TCP CONNECT and UDP ASSOCIATE to a fixed Tailcat server and, if it is an exit node, to other hosts; other `tc...` addresses remain |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
 | Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, SFTP, Unix PTY/window resize; Windows ConPTY remains |
 | `cp` | ✅ | System `scp` over SFTP through Tailcat |
 | `files`, `recv`, `ls` | ✅ | Rooted SFTP service with read-only, read-write, and write-only drop-box modes; native SFTP listing |
-| Exit-node forwarding | ❌ | Arbitrary destination TCP/UDP forwarding is not implemented yet |
+| Exit-node forwarding | ✅ | `serve exit-node` for TCP and UDP to IPv4 and IPv6 addresses, used through `socks`, `forward`, `ssh -p` and the pipe client; compatible with upstream both ways |
 | Direct NAT traversal | 🟡 | STUN, disco and direct UDP over IPv4 and IPv6, compatible with upstream; the relay carries traffic until a path works and takes over if it stops. No port mapping (UPnP, NAT-PMP, PCP) yet |
 
 `✅` means the native path exists and has automated coverage. `🟡` means useful functionality exists but upstream parity is incomplete. `❌` is intentionally not presented as implemented.
@@ -165,6 +165,28 @@ Open a remote HTTP service:
 ```sh
 tailcat browse tc...
 ```
+
+## Exit node
+
+An exit node lets clients reach everything that the server can reach, such as the other computers in its network:
+
+```sh
+tailcat serve exit-node
+```
+
+Name those computers by IP address and port, or use the SOCKS5 proxy:
+
+```sh
+tailcat tc... 192.168.1.10:80
+tailcat forward tc... 13306:192.168.1.10:3306 1053:192.168.1.1:53/udp
+tailcat ssh -p 192.168.1.10 tc...
+tailcat socks --listen=1080 tc...
+curl --proxy socks5h://127.0.0.1:1080 http://192.168.1.10/
+```
+
+The proxy looks host names up on the client, as upstream does, and prefers IPv4. A name that only the server's network knows therefore needs its IP address.
+
+Clients of an exit node can use every service that trusts the server's network or listens only on the server itself, so restrict them with `--allow`. All clients of a server together can have 256 TCP connections and, through an exit node, 512 UDP flows.
 
 ## Build
 

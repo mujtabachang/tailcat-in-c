@@ -3,16 +3,20 @@
 
 #include "tailcat/socks_udp.hpp"
 
+#include "tailcat/exit_node.hpp"
 #include "tailcat/lwip_udp.hpp"
+#include "tailcat/protocol.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <exception>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -28,9 +32,18 @@ constexpr std::uint8_t kIpv6 = 0x04U;
 
 struct UdpRequest {
   std::size_t header_size = 0U;  // What follows is the client's data.
-  std::optional<std::string_view> name;  // Nothing if the target is an IP address.
+  std::string host;              // A name or a numeric address.
   std::uint16_t port = 0U;
 };
+
+std::string numeric_host(std::span<const std::uint8_t> address) {
+  HostUdpEndpoint endpoint;
+  endpoint.ipv6 = address.size() == 16U;
+  std::copy(address.begin(), address.end(), endpoint.address.begin());
+  auto text = host_udp_endpoint_text(endpoint);
+  text.erase(text.rfind(':'));
+  return endpoint.ipv6 ? text.substr(1U, text.size() - 2U) : text;
+}
 
 // Reads the header in front of each datagram: two zero bytes, a fragment
 // number, the target's address type, address and port. Fragments are optional
@@ -48,7 +61,9 @@ std::optional<UdpRequest> parse_request(std::span<const std::uint8_t> data) {
   out.header_size = port_at + 2U;
   if (data.size() < out.header_size) return std::nullopt;
   if (data[3] == kName) {
-    out.name = std::string_view(reinterpret_cast<const char*>(data.data()) + 5U, data[4]);
+    out.host.assign(data.begin() + 5, data.begin() + static_cast<std::ptrdiff_t>(port_at));
+  } else {
+    out.host = numeric_host(data.subspan(4U, port_at - 4U));
   }
   out.port = static_cast<std::uint16_t>((data[port_at] << 8U) | data[port_at + 1U]);
   return out;
@@ -63,7 +78,53 @@ Bytes associate_reply(const HostUdpEndpoint& endpoint) {
   return out;
 }
 
+// Finds the address of a host on a thread of its own, because it can take long.
+class PendingAddress {
+ public:
+  explicit PendingAddress(std::string host) : state_(std::make_shared<State>()) {
+    std::thread([state = state_, host = std::move(host)] {
+      const auto address = resolve_exit_node_address(host);
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->address = address;
+      state->done = true;
+    }).detach();
+  }
+
+  bool done() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->done;
+  }
+  // Nothing if the host is unknown. Call only once done.
+  std::optional<Ip6Address> address() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->address;
+  }
+
+ private:
+  struct State {
+    std::mutex mutex;
+    bool done = false;
+    std::optional<Ip6Address> address;
+  };
+  std::shared_ptr<State> state_;
+};
+
+// Datagrams of one flow that wait for the address of their target.
+constexpr std::size_t kMaxWaiting = 16U;
+// Names being looked up at once, each on its own thread.
+constexpr std::size_t kMaxLookups = 32U;
+
 }  // namespace
+
+bool is_other_tailcat_address(std::string_view host) {
+  if (!host.starts_with("tc") || host.find('.') != std::string_view::npos) return false;
+  try {
+    (void)parse_tailcat_addr(host);
+    return true;
+  } catch (const std::exception&) {
+    return false;  // An ordinary name that starts like one.
+  }
+}
 
 bool is_socks_server_name(std::string_view host, std::string_view server_address) {
   constexpr std::string_view name = "server.tailcat";
@@ -123,12 +184,18 @@ struct SocksUdpRelay::Impl {
   // The association, the client's own address and port, and the header of its
   // datagrams, which names the target. Answers start with the same header.
   using Key = std::tuple<std::uint64_t, HostUdpEndpoint, Bytes>;
+  struct Flow {
+    std::shared_ptr<LwipUdpSocket> tunnel;  // Null until the target's address is known.
+    std::uint16_t port = 0U;
+    std::optional<PendingAddress> lookup;
+    std::vector<Bytes> waiting;
+  };
 
   Ip6Address server;
   std::string server_address;
   std::map<std::uint64_t, std::shared_ptr<SocksUdpAssociation>> associations;
   std::uint64_t next_id = 0U;
-  UdpFlowTable<Key, std::shared_ptr<LwipUdpSocket>> flows;
+  UdpFlowTable<Key, Flow> flows;
   bool explained = false;
 
   Impl(const Ip6Address& address, std::string name, UdpFlowLimits limits)
@@ -164,32 +231,84 @@ struct SocksUdpRelay::Impl {
 
   void send(std::uint64_t id, const HostUdpDatagram& datagram) {
     const auto request = parse_request(datagram.payload);
-    if (!request) return;
-    if (!request->name || !is_socks_server_name(*request->name, server_address)) {
+    if (!request || request->port == 0U) return;
+    if (!is_socks_server_name(request->host, server_address) &&
+        is_other_tailcat_address(request->host)) {
       // SOCKS5 has no way to tell the client.
       if (!explained) {
-        std::cerr << "# SOCKS5 UDP reaches only server.tailcat; dropping datagrams for others\n";
+        std::cerr << "# SOCKS5 UDP cannot reach other tailcat addresses; dropping datagrams for "
+                     "them\n";
       }
       explained = true;
       return;
     }
-    if (request->port == 0U) return;
     const auto data = std::span(datagram.payload);
     const auto header = data.first(request->header_size);
+    const auto payload = data.subspan(request->header_size);
     try {
-      const auto& tunnel = flows.use({id, datagram.source, Bytes(header.begin(), header.end())},
-                                     [&] { return LwipUdpSocket::connect(server, request->port); });
-      tunnel->send(data.subspan(request->header_size));
+      auto& flow = flows.use({id, datagram.source, Bytes(header.begin(), header.end())},
+                             [&] { return open_flow(*request); });
+      if (flow.tunnel) {
+        flow.tunnel->send(payload);
+      } else if (flow.waiting.size() < kMaxWaiting) {
+        flow.waiting.emplace_back(payload.begin(), payload.end());
+      }
     } catch (const std::exception&) {
       // Too large or out of memory. Drop it, as a busy network would.
     }
   }
 
+  Flow open_flow(const UdpRequest& request) {
+    Flow flow;
+    flow.port = request.port;
+    if (is_socks_server_name(request.host, server_address)) {
+      flow.tunnel = LwipUdpSocket::connect(server, request.port);
+    } else if (const auto address = parse_exit_node_address(request.host)) {
+      flow.tunnel = LwipUdpSocket::connect(*address, request.port);
+    } else {
+      std::size_t lookups = 0U;
+      flows.visit_all([&](const Key&, const Flow& other) {
+        if (other.lookup && !other.lookup->done()) ++lookups;
+        return false;
+      });
+      if (lookups >= kMaxLookups) throw std::runtime_error("too many names to look up");
+      flow.lookup.emplace(request.host);
+    }
+    return flow;
+  }
+
+  void finish_lookups() {
+    std::vector<Key> unknown;
+    flows.visit_all([&](const Key& key, Flow& flow) {
+      if (!flow.lookup || !flow.lookup->done()) return false;
+      try {
+        const auto address = flow.lookup->address();
+        if (!address) throw std::runtime_error("unknown host");
+        flow.tunnel = LwipUdpSocket::connect(*address, flow.port);
+      } catch (const std::exception&) {
+        unknown.push_back(key);  // The next datagram tries again.
+        return false;
+      }
+      flow.lookup.reset();
+      for (const auto& payload : std::exchange(flow.waiting, {})) {
+        try {
+          flow.tunnel->send(payload);
+        } catch (const std::exception&) {
+          // Too large or out of memory. Drop it.
+        }
+      }
+      return true;
+    });
+    for (const auto& key : unknown) {
+      flows.remove_if([&key](const Key& other) { return other == key; });
+    }
+  }
+
   void to_host() {
-    flows.visit_all([&](const Key& key, const auto& tunnel) {
+    flows.visit_all([&](const Key& key, const Flow& flow) {
       const auto& [id, client, header] = key;
       bool moved = false;
-      while (const auto datagram = tunnel->receive()) {
+      while (const auto datagram = flow.tunnel ? flow.tunnel->receive() : std::nullopt) {
         Bytes answer = header;
         answer.insert(answer.end(), datagram->payload.begin(), datagram->payload.end());
         (void)associations.at(id)->socket().send_to(client, answer);
@@ -212,6 +331,7 @@ void SocksUdpRelay::add(std::shared_ptr<SocksUdpAssociation> association) {
 void SocksUdpRelay::poll() {
   impl_->remove_closed();
   impl_->to_tunnel();
+  impl_->finish_lookups();
   impl_->to_host();
   impl_->flows.expire();
 }

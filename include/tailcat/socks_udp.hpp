@@ -21,6 +21,10 @@ namespace tailcat {
 // own tc... address, or no name at all, as upstream.
 bool is_socks_server_name(std::string_view host, std::string_view server_address);
 
+// Whether a SOCKS5 host name is the address of some other Tailcat server, which this
+// proxy cannot reach yet.
+bool is_other_tailcat_address(std::string_view host);
+
 // One SOCKS5 client that asked for UDP ASSOCIATE. It lasts as long as the TCP
 // connection on which the client asked.
 class SocksUdpAssociation {
@@ -47,8 +51,8 @@ class SocksUdpAssociation {
   std::atomic<bool> closed_{false};
 };
 
-// Carries the datagrams of all associations to the UDP ports of one Tailcat
-// server, and the answers back. The Tailcat data plane must outlive this object.
+// Carries the datagrams of all associations to one Tailcat server or, through it, to
+// other hosts, and the answers back. The Tailcat data plane must outlive this object.
 class SocksUdpRelay {
  public:
   SocksUdpRelay(const Ip6Address& server, std::string server_address, UdpFlowLimits limits = {});

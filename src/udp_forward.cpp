@@ -123,7 +123,9 @@ struct LocalUdpForwarder::Impl {
         if (!datagram) break;
         try {
           const auto& tunnel = flows.use({index, datagram->source}, [&] {
-            return LwipUdpSocket::connect(server, mappings[index].remote_port);
+            const auto& mapping = mappings[index];
+            return LwipUdpSocket::connect(mapping.remote_address.value_or(server),
+                                          mapping.remote_port);
           });
           tunnel->send(datagram->payload);
         } catch (const std::exception&) {

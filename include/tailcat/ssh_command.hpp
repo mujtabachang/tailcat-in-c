@@ -26,6 +26,10 @@ std::string ssh_proxy_command(std::string_view executable,
                               std::string_view port,
                               bool verbose,
                               std::string_view key_name = {});
+// The port argument of "ssh" and "cp" as "tailcat <address>" takes it: a port, or an
+// IP:port that the server reaches as an exit node. A bare IP means its port 22.
+std::string parse_ssh_port(std::string_view text);
+
 std::string ssh_destination_host(std::string_view address);
 
 }  // namespace tailcat
