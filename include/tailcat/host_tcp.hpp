@@ -36,6 +36,9 @@ class HostTcpStream {
   // read_some().
   void close() noexcept;
   bool open() const noexcept;
+  // The numeric address of each end, such as 127.0.0.1 or fe80::1%en0.
+  std::string local_address() const;
+  std::string remote_address() const;
 
  private:
   struct Impl;

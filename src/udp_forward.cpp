@@ -6,70 +6,13 @@
 #include "tailcat/host_udp.hpp"
 #include "tailcat/lwip_udp.hpp"
 
-#include <algorithm>
 #include <exception>
 #include <map>
-#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
 
 namespace tailcat {
-namespace {
-
-using Clock = std::chrono::steady_clock;
-
-// Datagrams taken from one host socket per round, so that a flood on one
-// cannot keep the event loop from everything else.
-constexpr int kMaxBurst = 128;
-
-template <typename Key, typename Flow>
-class FlowTable {
- public:
-  explicit FlowTable(UdpFlowLimits limits) : limits_(limits) {}
-
-  // The flow for this key, made by `make` if there is none.
-  template <typename Make>
-  Flow& use(const Key& key, Make make) {
-    auto it = flows_.find(key);
-    if (it == flows_.end()) {
-      auto flow = make();
-      if (flows_.size() >= limits_.flows) {
-        flows_.erase(std::min_element(flows_.begin(), flows_.end(), [](const auto& a, const auto& b) {
-          return a.second.used < b.second.used;
-        }));
-      }
-      it = flows_.emplace(key, Entry{std::move(flow), {}}).first;
-    }
-    it->second.used = Clock::now();
-    return it->second.flow;
-  }
-
-  // Calls `visit` for each flow. It returns whether the flow carried anything.
-  template <typename Visit>
-  void visit_all(Visit visit) {
-    for (auto& [key, entry] : flows_) {
-      if (visit(key, entry.flow)) entry.used = Clock::now();
-    }
-  }
-
-  void expire() {
-    const auto oldest = Clock::now() - limits_.idle;
-    std::erase_if(flows_, [oldest](const auto& item) { return item.second.used < oldest; });
-  }
-
-  std::size_t size() const noexcept { return flows_.size(); }
-
- private:
-  struct Entry {
-    Flow flow;
-    Clock::time_point used;
-  };
-  UdpFlowLimits limits_;
-  std::map<Key, Entry> flows_;
-};
-
-}  // namespace
 
 bool take_udp_suffix(std::string_view& port) {
   const bool udp = port.ends_with("/udp");
@@ -83,7 +26,7 @@ struct ServedUdpPorts::Impl {
 
   std::string host;
   std::map<std::uint16_t, std::shared_ptr<LwipUdpSocket>> tunnels;
-  FlowTable<Key, std::shared_ptr<HostUdpSocket>> flows;
+  UdpFlowTable<Key, std::shared_ptr<HostUdpSocket>> flows;
 
   Impl(const std::vector<std::uint16_t>& ports, std::string host_name, UdpFlowLimits limits)
       : host(std::move(host_name)), flows(limits) {
@@ -122,7 +65,7 @@ struct ServedUdpPorts::Impl {
       if (!ready[index++]) return false;
       const auto& [port, client, client_port] = key;
       bool moved = false;
-      for (int i = 0; i < kMaxBurst; ++i) {
+      for (int i = 0; i < kMaxUdpBurst; ++i) {
         const auto datagram = socket->receive();
         if (!datagram) break;
         moved = true;
@@ -155,7 +98,7 @@ struct LocalUdpForwarder::Impl {
   Ip6Address server;
   std::vector<UdpForwardMapping> mappings;
   std::vector<std::shared_ptr<HostUdpSocket>> listeners;
-  FlowTable<Key, std::shared_ptr<LwipUdpSocket>> flows;
+  UdpFlowTable<Key, std::shared_ptr<LwipUdpSocket>> flows;
 
   Impl(const Ip6Address& server_address, std::vector<UdpForwardMapping> configured,
        const std::string& bind_address, UdpFlowLimits limits)
@@ -174,7 +117,7 @@ struct LocalUdpForwarder::Impl {
     for (const auto& listener : listeners) sockets.push_back(listener.get());
     const auto ready = HostUdpSocket::wait_readable(sockets, std::chrono::milliseconds{0});
     for (std::size_t index = 0U; index < listeners.size(); ++index) {
-      for (int i = 0; ready[index] && i < kMaxBurst; ++i) {
+      for (int i = 0; ready[index] && i < kMaxUdpBurst; ++i) {
         const auto datagram = listeners[index]->receive();
         if (!datagram) break;
         try {

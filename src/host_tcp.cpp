@@ -4,6 +4,7 @@
 #include "tailcat/host_tcp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -126,6 +127,24 @@ NativeSocket connect_socket(const std::string& host, std::uint16_t port) {
   return result;
 }
 
+// Reads the address of one end of a connection with getsockname or getpeername.
+template <typename GetName>
+std::string numeric_address(NativeSocket socket, GetName get_name) {
+  sockaddr_storage address{};
+  SocketLength length = static_cast<SocketLength>(sizeof(address));
+  std::array<char, 128> text{};
+  if (get_name(socket, reinterpret_cast<sockaddr*>(&address), &length) != 0 ||
+      getnameinfo(reinterpret_cast<const sockaddr*>(&address), length, text.data(),
+                  static_cast<SocketLength>(text.size()), nullptr, 0, NI_NUMERICHOST) != 0) {
+    throw std::runtime_error("cannot read the address of a TCP connection");
+  }
+  std::string out(text.data());
+  // An IPv4 connection to a listener that takes both kinds.
+  constexpr std::string_view mapped = "::ffff:";
+  if (out.starts_with(mapped) && out.find('.') != std::string::npos) out.erase(0U, mapped.size());
+  return out;
+}
+
 std::uint16_t socket_port(NativeSocket socket) noexcept {
   sockaddr_storage address{};
   SocketLength length = static_cast<SocketLength>(sizeof(address));
@@ -175,6 +194,12 @@ NativeSocket listen_socket(const std::string& host, std::uint16_t port) {
 #else
     (void)setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #endif
+    if (address->ai_family == AF_INET6) {
+      // "Every address" includes IPv4. Windows leaves it out unless asked.
+      const int v6only = 0;
+      (void)setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY,
+                       reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+    }
     const auto len = static_cast<SocketLength>(address->ai_addrlen);
     if (::bind(socket, address->ai_addr, len) == 0 && ::listen(socket, 64) == 0) {
       result = socket;
@@ -344,6 +369,18 @@ void HostTcpStream::close() noexcept {
 }
 
 bool HostTcpStream::open() const noexcept { return impl_ && !impl_->closed; }
+
+std::string HostTcpStream::local_address() const {
+  return numeric_address(impl_->socket, [](auto socket, sockaddr* address, SocketLength* length) {
+    return ::getsockname(socket, address, length);
+  });
+}
+
+std::string HostTcpStream::remote_address() const {
+  return numeric_address(impl_->socket, [](auto socket, sockaddr* address, SocketLength* length) {
+    return ::getpeername(socket, address, length);
+  });
+}
 
 struct HostTcpListener::Impl {
   explicit Impl(NativeSocket native) : socket(native), bound_port(socket_port(native)) {}

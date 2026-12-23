@@ -205,6 +205,7 @@ add_library(tailcat_core STATIC
   src/port_forward.cpp
   src/local_forward.cpp
   src/udp_forward.cpp
+  src/socks_udp.cpp
   src/rooted_fs_posix.cpp
   src/rooted_fs_windows.cpp
   src/sftp_server.cpp
@@ -314,6 +315,11 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_host_tcp_tests tests/host_tcp_test.cpp)
     target_link_libraries(tailcat_host_tcp_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_host_tcp COMMAND tailcat_host_tcp_tests)
+
+    add_executable(tailcat_socks_udp_tests tests/socks_udp_test.cpp)
+    target_link_libraries(tailcat_socks_udp_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_socks_udp COMMAND tailcat_socks_udp_tests)
+    set_tests_properties(tailcat_socks_udp PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_udp_forward_tests tests/udp_forward_test.cpp)
     target_link_libraries(tailcat_udp_forward_tests PRIVATE tailcat_core)
