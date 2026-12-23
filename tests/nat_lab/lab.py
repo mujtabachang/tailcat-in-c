@@ -20,6 +20,7 @@ network namespaces. Nothing reaches the real network.
   exit       like nat, and the server is an exit node: the client uses it to reach a
              third computer in the network of the server
   options    like nat, with the options of ping, serve, genkey and forward
+  services   like nat, with a server that runs commands
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
@@ -50,6 +51,9 @@ go cpp exit
 cpp cpp options
 cpp go options
 go cpp options
+cpp cpp services
+cpp go services
+go cpp services
 """
 
 
@@ -117,15 +121,56 @@ def run(name, *args, data='', seconds=30, relay_list=True):
         return subprocess.CompletedProcess(args, 'timeout', str(e.stdout), str(e.stderr))
 
 
+checks, bad = [], []
+
+
+def check(what, ok, shown=''):
+    if not ok:
+        bad.append(f'{what}: {shown}')
+    checks.append(what)
+
+
+def report():
+    print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
+    return not bad
+
+
+def try_services():
+    client_key = f'{W}/client.json'
+    public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
+    me = f'--key={client_key}'
+
+    def serve(name, *args):
+        p = start(S, name, BIN[srv], '--key=new', 'serve', *args)
+        return p, find(name, r'(tc[\w-]{40,})')
+
+    # The command answers a client that has not finished, and ends before it.
+    _, address = serve('exec', '--log', '9000', '--', 'sh', '-c',
+                       'read line; echo "$line"; env | grep ^TAILCAT_.*_ | sort')
+    r = run(C, BIN[cli], me, address, '1234', data='hi\n' + 'x' * 1_000_000)
+    lines = dict(line.split('=', 1) for line in r.stdout.split('\n')[1:-1])
+    check('exec', r.stdout.startswith('hi\n') and lines.get('TAILCAT_PEER_KEY') == public and
+          lines.get('TAILCAT_LOCAL_ADDR', '').endswith(']:1234') and 'TAILCAT_REMOTE_ADDR' in lines, r)
+    r = run(C, BIN[cli], me, address, '9000', data='ehi')
+    check('a served port next to exec', r.stdout == 'hi', r)
+    check('log of exec', re.search(rf'\[conn\] close peer={public} proto=tcp port=1234 service=exec', read('exec')), read('exec')[-900:])
+    data = ''.join(chr(65 + i * 31 % 58) for i in range(3_000_000))
+    server, address = serve('cat', 'exec', '--', 'cat')
+    r = run(C, BIN[cli], me, address, '1', data=data)
+    check('3 MB through exec', r.returncode == 0 and r.stdout == data, r.returncode)
+
+    # SSH sessions that run one command only.
+    _, address = serve('ssh', 'no-auth-ssh', '--', 'sh', '-c', 'cat; echo "cmd=$SSH_ORIGINAL_COMMAND $TAILCAT_PEER_KEY"; exit 7')
+    r = run(C, BIN[cli], me, 'ssh', address, 'echo', 'hi', data='line\n')
+    check('ssh -- command', r.stdout == f'line\ncmd=echo hi {public}\n' and r.returncode == 7, r)
+    if cli == 'cpp':
+        r = run(C, BIN[cli], me, 'ls', address)
+        check('no files next to it', r.returncode == 1 and not r.stdout, r)
+    return report()
+
+
 def try_options():
     """Both programs also use a key and an address that the other one made."""
-    bad = []
-
-    def check(what, ok, shown=''):
-        if not ok:
-            bad.append(f'{what}: {shown}')
-        checks.append(what)
-    checks = []
     client_key, server_key = f'{W}/client.json', f'{W}/server.json'
     public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
     check('genkey --client', re.fullmatch('nodekey:[0-9a-f]{64}', public), public)
@@ -182,8 +227,7 @@ def try_options():
         check('ssh command without input', r.stdout == 'end\n', r)
         r = run(C, BIN[cli], 'ssh', address, 'yes | head -1; echo end')
         check('ssh after it', ssh.poll() is None and r.stdout == 'y\nend\n' and 'roken pipe' not in r.stderr, r)
-    print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
-    return not bad
+    return report()
 
 
 def read(log):
@@ -422,6 +466,8 @@ try:
     time.sleep(.5)
     if scenario == 'options':
         sys.exit(not try_options())
+    if scenario == 'services':
+        sys.exit(not try_services())
     start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
     address = find('server', r'(tc[\w-]{40,})')
     if scenario == 'exit':

@@ -178,8 +178,10 @@ add_library(tailcat_core STATIC
   src/address_resolver.cpp
   src/bounded_io.cpp
   src/cli.cpp
+  src/command_process.cpp
   src/duration.cpp
   src/embedded_ssh.cpp
+  src/exec_service.cpp
   src/exit_node.cpp
   src/extra_commands.cpp
   src/forward_command.cpp
@@ -342,6 +344,11 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_serve_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_serve COMMAND tailcat_serve_tests)
     set_tests_properties(tailcat_serve PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_exec_tests tests/exec_test.cpp)
+    target_link_libraries(tailcat_exec_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_exec COMMAND tailcat_exec_tests)
+    set_tests_properties(tailcat_exec PROPERTIES TIMEOUT 120)
 
     add_executable(tailcat_exit_node_tests tests/exit_node_test.cpp)
     target_link_libraries(tailcat_exit_node_tests PRIVATE tailcat_core Threads::Threads)

@@ -103,11 +103,12 @@ void add_item(ServeSpec& spec, std::string_view item) {
     spec.tcp_ports.reset(0U);
     return;
   }
-  if (item == "ssh" || item == "no-auth-ssh" || item == "files" || item == "exit-node") {
+  if (item == "ssh" || item == "no-auth-ssh" || item == "files" || item == "exec" ||
+      item == "exit-node") {
     spec.services.emplace(item);
     return;
   }
-  if (item == "exec" || item == "perf") {
+  if (item == "perf") {
     throw std::invalid_argument("the " + quoted(item) +
                                 " service of upstream Tailcat is not supported yet");
   }
@@ -178,10 +179,15 @@ void add_serve_argument(ServeSpec& spec, std::string_view argument) {
     if (comma == std::string_view::npos) break;
     argument.remove_prefix(comma + 1U);
   }
-  if (spec.other_ports && spec.exit_node()) {
-    throw std::invalid_argument(
-        "a Unix socket for all other ports cannot be combined with the exit-node service, which "
-        "also accepts all ports");
+  check_serve_spec(spec);
+}
+
+void check_serve_spec(const ServeSpec& spec) {
+  for (const std::string service : {"exec", "exit-node"}) {
+    if (spec.other_ports && spec.services.contains(service)) {
+      throw std::invalid_argument("a Unix socket for all other ports cannot be combined with the " +
+                                  service + " service, which also accepts all ports");
+    }
   }
   if (spec.other_ports && spec.tcp_ports.count() == 65535U) {
     throw std::invalid_argument(
@@ -211,7 +217,7 @@ std::vector<std::string> describe_served_tcp(const ServeSpec& spec) {
   }
   if (!same_port.empty()) out.insert(out.begin(), same_port + " -> localhost");
   if (spec.other_ports) out.push_back("all other ports -> " + host_target_text(*spec.other_ports));
-  if (spec.exit_node() && spec.tcp_ports.count() < 65535U) {
+  if (spec.exit_node() && !spec.exec() && spec.tcp_ports.count() < 65535U) {
     out.push_back("all other ports -> localhost");
   }
   return out;

@@ -14,8 +14,9 @@ struct ServerOptions {
   std::string serve_list;   // From --serve, instead of arguments.
 };
 
-// "tailcat serve [options] [PORTS|SERVICES]...". Without anything to serve, it writes
-// what the first client sends to standard output, as "tailcat" alone does.
+// "tailcat serve [options] [PORTS|SERVICES]... [-- COMMAND]". Without anything to
+// serve, it writes what the first client sends to standard output, as "tailcat" alone
+// does.
 int run_serve_command(const std::vector<std::string>& args, const ServerOptions& options);
 // "tailcat recv [--accept-dirs] [serve options] [DIR]" serves DIR as a drop box.
 int run_recv_command(const std::vector<std::string>& args, const ServerOptions& options);

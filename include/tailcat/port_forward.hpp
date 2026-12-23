@@ -22,9 +22,12 @@ class ServedTcpPorts {
   // Called for each connection. What it returns is kept until the connection ends.
   using OnOpen = std::function<std::shared_ptr<void>(const LwipTcpStream&)>;
 
+  // Offered each connection first. Returns whether another service takes it.
+  using Take = std::function<bool(const std::shared_ptr<LwipTcpStream>&)>;
+
   // With log_failures, targets that cannot be reached are named on stderr.
   ServedTcpPorts(std::shared_ptr<LwipTcpListener> listener, ChooseTarget choose_target,
-                 bool log_failures = false, OnOpen on_open = {});
+                 bool log_failures = false, OnOpen on_open = {}, Take take = {});
   ~ServedTcpPorts();
   ServedTcpPorts(const ServedTcpPorts&) = delete;
   ServedTcpPorts& operator=(const ServedTcpPorts&) = delete;

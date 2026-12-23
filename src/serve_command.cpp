@@ -6,6 +6,7 @@
 #include "tailcat/access_log.hpp"
 #include "tailcat/arguments.hpp"
 #include "tailcat/bounded_io.hpp"
+#include "tailcat/command_process.hpp"
 #include "tailcat/crypto.hpp"
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
@@ -13,6 +14,7 @@
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/direct_transport.hpp"
 #include "tailcat/embedded_ssh.hpp"
+#include "tailcat/exec_service.hpp"
 #include "tailcat/exit_node.hpp"
 #include "tailcat/host_udp.hpp"
 #include "tailcat/nearest_relay.hpp"
@@ -53,10 +55,12 @@ struct ServeArguments {
   std::string ssh_authorized_key_sources;
   std::optional<FileService> files;
   ServeSpec spec;
+  std::vector<std::string> command;  // From after "--".
 
   bool ssh() const { return spec.services.contains("ssh"); }
   bool no_auth_ssh() const { return spec.services.contains("no-auth-ssh"); }
-  bool embedded_ssh() const { return ssh() || no_auth_ssh() || files; }
+  bool shell() const { return ssh() || no_auth_ssh(); }
+  bool embedded_ssh() const { return shell() || files; }
   // What answers on port 22, for the log.
   std::string ssh_name() const {
     std::string out = ssh() ? "ssh" : no_auth_ssh() ? "no-auth-ssh" : "";
@@ -85,7 +89,13 @@ ServeArguments parse_serve_arguments(const std::vector<std::string>& args,
                                      const std::string& serve_list) {
   ServeArguments out;
   std::vector<std::string> served;
+  bool has_command = false;
   for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--") {
+      has_command = true;
+      out.command.assign(args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
+      break;
+    }
     if (const auto psk = take_switch(args[i], "--psk")) {
       out.psk = psk;
     } else if (const auto full = take_switch(args[i], "--full-address")) {
@@ -114,6 +124,19 @@ ServeArguments parse_serve_arguments(const std::vector<std::string>& args,
   }
   for (const auto& argument : served) add_serve_argument(out.spec, argument);
   if (out.spec.services.contains("files") && !out.files) out.files = parse_files_flag("");
+  if (has_command) {
+    if (out.command.empty()) throw std::invalid_argument("no command given after --");
+    out.command.front() = find_program(out.command.front());
+    if (out.shell() && out.files) {
+      throw std::invalid_argument(
+          "the 'files' service cannot be served with an SSH -- command, which allows nothing but "
+          "that command");
+    }
+    if (!out.shell()) out.spec.services.emplace("exec");
+    check_serve_spec(out.spec);
+  } else if (out.spec.exec()) {
+    throw std::invalid_argument("the 'exec' service requires a command after --");
+  }
 
   const auto& spec = out.spec;
   for (const auto& [port, target] : spec.tcp_targets) {
@@ -297,6 +320,19 @@ struct Server {
                                                 service));
   }
 
+  // Tells a command who is connected. The tunnel has already verified the key.
+  CommandEnvironment peer_environment(const LwipTcpStream& stream) const {
+    CommandEnvironment out{
+        {"TAILCAT_REMOTE_ADDR",
+         exit_node_target_text({stream.remote_address(), stream.remote_port()})},
+        {"TAILCAT_LOCAL_ADDR",
+         exit_node_target_text({stream.local_address(), stream.local_port()})}};
+    if (const auto key = data.peer_at(stream.remote_address())) {
+      out.emplace_back("TAILCAT_PEER_KEY", node_public_text(*key));
+    }
+    return out;
+  }
+
   void announce(const ServeArguments& args, const ServerOptions& options) const {
     std::cerr << "# Selected bootstrap relay region " << bootstrap.region.region_id;
     if (!bootstrap.region.region_name.empty()) std::cerr << ", " << bootstrap.region.region_name;
@@ -375,6 +411,7 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
   Server server(arguments, options);
   auto& data = server.data;
   std::unique_ptr<EmbeddedSshServer> embedded_ssh;
+  std::unique_ptr<ServedCommand> command;
   std::unique_ptr<ServedTcpPorts> forwarding;
   std::unique_ptr<ServedUdpPorts> udp_forwarding;
   std::unique_ptr<ExitNodeUdp> exit_node_udp;
@@ -383,7 +420,9 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
     // Alone, the file service relies on the Tailcat address and --allow, like
     // no-auth-ssh. Alongside "ssh" it needs an authorized key too.
     ssh.allow_none = !arguments.ssh();
-    ssh.allow_shell = arguments.ssh() || arguments.no_auth_ssh();
+    ssh.allow_shell = arguments.shell();
+    ssh.only_command = arguments.command;
+    ssh.environment = [&](const LwipTcpStream& stream) { return server.peer_environment(stream); };
     ssh.files = arguments.files;
     ssh.verbose = options.verbose;
     ssh.authorized_key_blobs = std::move(authorized_key_blobs);
@@ -404,6 +443,20 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
         return server.log_open(stream, forwarded ? "forward" : "exit-node");
       };
     }
+    ServedTcpPorts::Take take;
+    if (spec.exec()) {
+      command = std::make_unique<ServedCommand>(
+          arguments.command,
+          [&](const LwipTcpStream& stream) { return server.peer_environment(stream); },
+          options.verbose);
+      take = [&, own](const std::shared_ptr<LwipTcpStream>& stream) {
+        if (stream->local_address() != own || !spec.runs_command(stream->local_port())) {
+          return false;
+        }
+        command->serve(stream, server.log ? server.log_open(*stream, "exec") : nullptr);
+        return true;
+      };
+    }
     forwarding = std::make_unique<ServedTcpPorts>(
         data.listen_where([&spec, own](const Ip6Address& address, std::uint16_t port) {
           return address == own ? spec.serves_tcp(port) : spec.exit_node();
@@ -412,7 +465,7 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
           return address == own ? spec.tcp_target(port)
                                 : HostTarget{exit_node_address_text(address), port, {}};
         },
-        options.verbose, std::move(on_open));
+        options.verbose, std::move(on_open), std::move(take));
   }
   if (spec.exit_node()) {
     ExitNodeUdp::OnOpen on_open;
@@ -440,6 +493,12 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
     std::cerr << "# Serving files from " << arguments.files->directory << " ("
               << file_serve_mode_name(arguments.files->mode) << ")\n";
   }
+  if (arguments.shell() && !arguments.command.empty()) {
+    std::cerr << "# SSH sessions run only " << command_text(arguments.command) << '\n';
+  }
+  if (command) {
+    std::cerr << "# Running " << command_text(arguments.command) << " for each connection\n";
+  }
   if (spec.exit_node()) {
     std::cerr << "# Exit node: clients can reach every address that this computer can, and all of "
                  "its own TCP ports\n";
@@ -463,7 +522,11 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
       std::cerr << "# serving UDP " << port << " -> " << host_target_text(target) << '\n';
     }
   }
-  if (arguments.no_auth_ssh() && !arguments.allow_keys) {
+  if (arguments.no_auth_ssh() && !arguments.allow_keys && !arguments.command.empty()) {
+    std::cerr << "# ⚠️ WARNING: no-auth-ssh runs the command for any client that knows the Tailcat "
+                 "address; use --allow or the authenticated ssh service for public/DNS-published "
+                 "addresses\n";
+  } else if (arguments.no_auth_ssh() && !arguments.allow_keys) {
     std::cerr << "# ⚠️ WARNING: no-auth-ssh accepts any client that knows the Tailcat address; "
                  "use --allow or the authenticated ssh service for public/DNS-published addresses\n";
   }
@@ -472,6 +535,7 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
     (void)data.pump_for(10ms);
     if (embedded_ssh) embedded_ssh->poll();
     if (forwarding) forwarding->poll();
+    if (command) command->poll();
     if (udp_forwarding) udp_forwarding->poll();
     if (exit_node_udp) exit_node_udp->poll();
   }
@@ -487,6 +551,8 @@ int run_recv_command(const std::vector<std::string>& args, const ServerOptions& 
   for (std::size_t i = 0; i < args.size(); ++i) {
     if (const auto directories = take_switch(args[i], "--accept-dirs")) {
       suffix = *directories ? ":wo+" : ":wo";
+    } else if (args[i] == "--") {
+      throw std::invalid_argument("recv serves only files and does not run a command");
     } else if (args[i].starts_with("--files")) {
       throw std::invalid_argument("recv takes the directory as an argument, not --files");
     } else if (const auto keys = take_option(args, i, "--allow")) {

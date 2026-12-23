@@ -28,10 +28,12 @@ struct ServedTcpPorts::Impl {
   ChooseTarget choose_target;
   bool log_failures;
   OnOpen on_open;
+  Take take;
   std::vector<std::unique_ptr<Connection>> connections;
 
   void accept_new() {
     while (auto tunnel = listener->accept()) {
+      if (take && take(tunnel)) continue;
       try {
         const auto target = choose_target(tunnel->local_address(), tunnel->local_port());
         connections.push_back(std::make_unique<Connection>(
@@ -69,9 +71,10 @@ struct ServedTcpPorts::Impl {
 };
 
 ServedTcpPorts::ServedTcpPorts(std::shared_ptr<LwipTcpListener> listener,
-                               ChooseTarget choose_target, bool log_failures, OnOpen on_open)
+                               ChooseTarget choose_target, bool log_failures, OnOpen on_open,
+                               Take take)
     : impl_(std::make_unique<Impl>(Impl{std::move(listener), std::move(choose_target),
-                                        log_failures, std::move(on_open), {}})) {}
+                                        log_failures, std::move(on_open), std::move(take), {}})) {}
 
 ServedTcpPorts::~ServedTcpPorts() = default;
 

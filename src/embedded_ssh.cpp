@@ -119,16 +119,6 @@ bool accepted_env(std::string_view key) {
   return key == "TERM" || key == "LANG" || key.rfind("LC_", 0) == 0;
 }
 
-#ifndef _WIN32
-// Writing to a command that no longer reads would otherwise end the whole server,
-// with the sessions of all other clients. Pipes have no option for this, unlike
-// sockets.
-void ignore_broken_pipes() { (void)signal(SIGPIPE, SIG_IGN); }
-// Programs inherit what is ignored, but expect to end when nobody reads their output.
-// Call this between fork() and exec().
-void restore_broken_pipes() { (void)signal(SIGPIPE, SIG_DFL); }
-#endif
-
 class ChildProcess {
  public:
   ChildProcess() = default;
@@ -136,9 +126,9 @@ class ChildProcess {
   ChildProcess(const ChildProcess&) = delete;
   ChildProcess& operator=(const ChildProcess&) = delete;
 
-  void start(const std::string& command,
-             const std::vector<std::pair<std::string, std::string>>& environment,
-             bool use_pty, int width, int height) {
+  // Runs `only_command`, or if that is empty, `command` in a shell.
+  void start(const std::vector<std::string>& only_command, const std::string& command,
+             const CommandEnvironment& environment, bool use_pty, int width, int height) {
     if (started_) throw std::runtime_error("SSH session process already started");
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{};
@@ -173,10 +163,12 @@ class ChildProcess {
       }
       line += " -Command \"" + escaped + "\"";
     }
+    if (!only_command.empty()) line = windows_command_line(only_command);
+    auto variables = windows_environment(environment);
     std::vector<char> mutable_line(line.begin(), line.end());
     mutable_line.push_back('\0');
     const BOOL ok = CreateProcessA(nullptr, mutable_line.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                                   CREATE_NO_WINDOW, variables.data(), nullptr, &si, &pi);
     CloseHandle(child_stdin);
     CloseHandle(child_stdout);
     CloseHandle(child_stderr);
@@ -186,7 +178,6 @@ class ChildProcess {
     }
     process_ = pi.hProcess;
     CloseHandle(pi.hThread);
-    (void)environment;
     (void)use_pty;
     (void)width;
     (void)height;
@@ -215,18 +206,7 @@ class ChildProcess {
           _exit(127);
         }
         if (slave > STDERR_FILENO) close(slave);
-        restore_broken_pipes();
-        for (const auto& [key, value] : environment) setenv(key.c_str(), value.c_str(), 1);
-        const auto home = env_value("HOME");
-        if (!home.empty()) (void)chdir(home.c_str());
-        const auto configured_shell = env_value("SHELL");
-        const std::string shell = configured_shell.empty() ? "/bin/sh" : configured_shell;
-        if (command.empty()) {
-          execl(shell.c_str(), shell.c_str(), "-l", static_cast<char*>(nullptr));
-        } else {
-          execl(shell.c_str(), shell.c_str(), "-c", command.c_str(), static_cast<char*>(nullptr));
-        }
-        _exit(127);
+        run_child(only_command, command, environment);
       }
       close(slave);
       pty_master_fd_ = master;
@@ -248,18 +228,7 @@ class ChildProcess {
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
-        restore_broken_pipes();
-        for (const auto& [key, value] : environment) setenv(key.c_str(), value.c_str(), 1);
-        const auto home = env_value("HOME");
-        if (!home.empty()) (void)chdir(home.c_str());
-        const auto configured_shell = env_value("SHELL");
-        const std::string shell = configured_shell.empty() ? "/bin/sh" : configured_shell;
-        if (command.empty()) {
-          execl(shell.c_str(), shell.c_str(), "-l", static_cast<char*>(nullptr));
-        } else {
-          execl(shell.c_str(), shell.c_str(), "-c", command.c_str(), static_cast<char*>(nullptr));
-        }
-        _exit(127);
+        run_child(only_command, command, environment);
       }
       close(in_pipe[0]);
       close(out_pipe[1]);
@@ -364,6 +333,33 @@ class ChildProcess {
 
  private:
 #ifndef _WIN32
+  // In the new process, with its standard files in place.
+  [[noreturn]] static void run_child(const std::vector<std::string>& only_command,
+                                     const std::string& command,
+                                     const CommandEnvironment& environment) {
+    prepare_child(STDERR_FILENO + 1);
+    for (const auto& [key, value] : environment) setenv(key.c_str(), value.c_str(), 1);
+    if (!only_command.empty()) {
+      std::vector<char*> arguments;
+      for (const auto& argument : only_command) {
+        arguments.push_back(const_cast<char*>(argument.c_str()));
+      }
+      arguments.push_back(nullptr);
+      execv(arguments.front(), arguments.data());
+      _exit(127);
+    }
+    const auto home = env_value("HOME");
+    if (!home.empty()) (void)chdir(home.c_str());
+    const auto configured_shell = env_value("SHELL");
+    const std::string shell = configured_shell.empty() ? "/bin/sh" : configured_shell;
+    if (command.empty()) {
+      execl(shell.c_str(), shell.c_str(), "-l", static_cast<char*>(nullptr));
+    } else {
+      execl(shell.c_str(), shell.c_str(), "-c", command.c_str(), static_cast<char*>(nullptr));
+    }
+    _exit(127);
+  }
+
   static void make_fd_nonblocking(int fd) {
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -469,7 +465,8 @@ struct SessionContext {
   std::unique_ptr<SftpServer> sftp;
   bool allow_shell = false;
   std::optional<FileService> files;
-  std::vector<std::pair<std::string, std::string>> environment;
+  const std::vector<std::string>* only_command = nullptr;
+  CommandEnvironment environment;
   const std::vector<std::string>* authorized_key_blobs = nullptr;
   bool allow_none = false;
   bool pty_requested = false;
@@ -563,11 +560,14 @@ int channel_window(ssh_session, ssh_channel, int width, int height, int, int,
 int start_session_process(SessionContext* context, const char* command) {
   if (context == nullptr || context->started() || !context->allow_shell) return SSH_ERROR;
   try {
+    const std::string wanted = command == nullptr ? "" : command;
+    const bool shell = context->only_command->empty();
+    auto environment = context->environment;
+    if (!shell && !wanted.empty()) environment.emplace_back("SSH_ORIGINAL_COMMAND", wanted);
     context->process = std::make_unique<ChildProcess>();
-    context->process->start(command == nullptr ? std::string{} : std::string(command),
-                            context->environment, context->pty_requested,
+    context->process->start(*context->only_command, wanted, environment, context->pty_requested,
                             context->pty_width, context->pty_height);
-    if (context->pty_requested && (command == nullptr || *command == '\0')) {
+    if (shell && context->pty_requested && wanted.empty()) {
       static constexpr std::string_view motd = "🐈 Connected via tailcat SSH.\r\n";
       (void)ssh_channel_write(context->channel, motd.data(),
                               static_cast<uint32_t>(motd.size()));
@@ -590,8 +590,8 @@ int channel_exec(ssh_session, ssh_channel, const char* command, void* userdata) 
 
 int channel_subsystem(ssh_session, ssh_channel, const char* subsystem, void* userdata) {
   auto* context = static_cast<SessionContext*>(userdata);
-  if (context == nullptr || context->started() || subsystem == nullptr ||
-      std::string_view(subsystem) != "sftp") {
+  if (context == nullptr || context->started() || !context->only_command->empty() ||
+      subsystem == nullptr || std::string_view(subsystem) != "sftp") {
     return SSH_ERROR;
   }
   try {
@@ -677,7 +677,7 @@ struct WorkerState {
 };
 
 void run_ssh_session(NativeSocket fd, const std::string& host_key,
-                     EmbeddedSshOptions options,
+                     EmbeddedSshOptions options, CommandEnvironment environment,
                      const std::shared_ptr<WorkerState>& state) noexcept {
   bool fd_owned_by_libssh = false;
   ssh_bind binding = nullptr;
@@ -687,6 +687,8 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
   context.authorized_key_blobs = &options.authorized_key_blobs;
   context.allow_none = options.allow_none;
   context.allow_shell = options.allow_shell;
+  context.only_command = &options.only_command;
+  context.environment = std::move(environment);
   context.files = options.files;
   try {
     binding = ssh_bind_new();
@@ -827,9 +829,12 @@ struct EmbeddedSshServer::Impl {
         SocketBridge bridge(tunnel);
         auto kept = options.on_open ? options.on_open(*tunnel) : nullptr;
         auto worker = std::make_shared<WorkerState>();
+        auto environment =
+            options.environment ? options.environment(*tunnel) : CommandEnvironment{};
         const NativeSocket ssh_fd = bridge.release_peer();
-        std::thread thread([ssh_fd, key = host_key, session_options = options, worker] {
-          run_ssh_session(ssh_fd, key, session_options, worker);
+        std::thread thread([ssh_fd, key = host_key, session_options = options,
+                            variables = std::move(environment), worker] {
+          run_ssh_session(ssh_fd, key, session_options, variables, worker);
         });
         connections.push_back(
             Connection{std::move(bridge), std::move(worker), std::move(thread), std::move(kept)});
@@ -876,9 +881,7 @@ struct EmbeddedSshServer::Impl {
 EmbeddedSshServer::EmbeddedSshServer(TailcatServerDataPlane& data_plane,
                                      EmbeddedSshOptions options)
     : impl_(std::make_unique<Impl>(data_plane, std::move(options))) {
-#ifndef _WIN32
   ignore_broken_pipes();
-#endif
 }
 EmbeddedSshServer::~EmbeddedSshServer() = default;
 void EmbeddedSshServer::poll() { impl_->poll(); }
