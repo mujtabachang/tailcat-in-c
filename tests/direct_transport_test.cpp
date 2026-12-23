@@ -557,7 +557,9 @@ void test_relay_gets_its_turn() {
 }
 
 // STUN: the public address is announced as well.
-void test_public_address() {
+// Either side can be the first to look for a path. A server often hears from a client
+// before it has anything to send.
+void check_public_address(bool peer_asks) {
   auto server = HostUdpSocket::bind("127.0.0.1", 0U);
   Relay relay;
   Peer a;
@@ -575,9 +577,16 @@ void test_public_address() {
   auto& inbox = relay.join(peer.public_key);
   DirectTransport transport(relay.join(a.identity.public_key), a.identity, std::move(options));
   transport.add_peer(peer.public_key, peer_disco.public_key);
-  transport.send_packet(peer.public_key, data_packet(1));
+  if (peer_asks) {
+    inbox.send_packet(a.identity.public_key,
+                      tailcat::seal_disco(peer_disco, a.disco, tailcat::DiscoCallMeMaybe{
+                                                                   {endpoint("127.0.0.1", 9)}}));
+  } else {
+    transport.send_packet(peer.public_key, data_packet(1));
+  }
 
-  const auto deadline = Clock::now() + 5s;
+  // Less than the time until the next round, which would announce it as well.
+  const auto deadline = Clock::now() + 3s;
   std::vector<HostUdpEndpoint> announced;
   int requests = 0;
   while (announced.size() < 2U) {
@@ -613,6 +622,9 @@ void test_public_address() {
           "announced the wrong addresses");
 }
 
+void test_public_address() { check_public_address(false); }
+void test_public_address_when_asked() { check_public_address(true); }
+
 }  // namespace
 
 int main() try {
@@ -637,7 +649,8 @@ int main() try {
       {"limits calls", test_limits_calls},
       {"keeps addresses apart", test_keeps_addresses_apart},
       {"relay gets its turn", test_relay_gets_its_turn},
-      {"public address", test_public_address}};
+      {"public address", test_public_address},
+      {"public address when asked", test_public_address_when_asked}};
   for (const auto& [name, test] : tests) {
     test();
     std::cerr << name << ": ok\n";

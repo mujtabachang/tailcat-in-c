@@ -287,10 +287,14 @@ struct DirectTransport::Impl {
     send_through_relay(node, peer, DiscoCallMeMaybe{own});
   }
 
+  // To every peer that a path is being looked for. That includes peers that asked
+  // for one before we had anything to send to them.
   void announce_to_all() {
     const auto now = Clock::now();
     for (const auto& [node, peer] : peers) {
-      if (active(peer, now) && !trusted(peer, now)) announce(node, peer);
+      const bool searching = peer.last_discovery != Clock::time_point{} &&
+                             now - peer.last_discovery < options.discovery_interval;
+      if ((active(peer, now) || searching) && !trusted(peer, now)) announce(node, peer);
     }
   }
 
