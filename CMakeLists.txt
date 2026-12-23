@@ -192,6 +192,7 @@ add_library(tailcat_core STATIC
   src/derp_http.cpp
   src/derp_reconnect.cpp
   src/derp_map.cpp
+  src/nearest_relay.cpp
   src/rendezvous.cpp
   src/wireguard_engine.cpp
   src/wireguard_derp.cpp
@@ -279,6 +280,10 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_derp_reconnect_tests tests/derp_reconnect_test.cpp)
     target_link_libraries(tailcat_derp_reconnect_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_derp_reconnect COMMAND tailcat_derp_reconnect_tests)
+
+    add_executable(tailcat_nearest_relay_tests tests/nearest_relay_test.cpp)
+    target_link_libraries(tailcat_nearest_relay_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_nearest_relay COMMAND tailcat_nearest_relay_tests)
 
     add_executable(tailcat_rendezvous_tests tests/rendezvous_test.cpp)
     target_link_libraries(tailcat_rendezvous_tests PRIVATE tailcat_core)

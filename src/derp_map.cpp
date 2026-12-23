@@ -126,9 +126,6 @@ DerpMap fetch_derp_map(const std::string& url) {
 
 DerpRegion select_derp_region(const DerpMap& map) {
   if (map.regions.empty()) throw std::runtime_error("cannot select from an empty DERP map");
-  // Region choice affects latency, not wire compatibility. Start with the first
-  // usable region; a netcheck/STUN latency scorer can replace this policy without
-  // changing addresses, DERP, WireGuard, or stream semantics.
   return map.regions.front();
 }
 

@@ -14,7 +14,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | --- | --- | --- |
 | `tc...` addresses | ✅ | CBOR/base64url encoding and decoding, including embedded DERP region data |
 | Node/disco keys, PSK, saved identities | ✅ | Native key generation, named/default client and server identities, `genkey`, `printpub`, list/delete |
-| DERP v2 + rendezvous | ✅ | HTTPS/TLS, authenticated DERP framing, MEOW/MEOWED |
+| DERP v2 + rendezvous | ✅ | HTTPS/TLS, authenticated DERP framing, MEOW/MEOWED, nearest relay chosen by measured delay |
 | WireGuard data plane | ✅ | Native C WireGuard engine with optional preshared key |
 | Userspace IPv6/TCP | ✅ | lwIP TCP over WireGuard, without TUN devices or host routes |
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
@@ -191,6 +191,8 @@ The shipped program is C/C++. CMake pins the native dependencies used by the imp
 - nlohmann/json for DERP maps and persisted configuration
 
 ## Network and interoperability model
+
+A new server measures the delay to each relay and uses the nearest one. `genkey` does the same once and saves the result, so the key's address stays valid; `--region` picks another relay. Keys made by 0.2.0-beta.3 or earlier without `--region` keep the relay that their address names.
 
 DERP currently carries rendezvous and encrypted peer packets. WireGuard provides end-to-end encryption; DERP sees ciphertext. Direct STUN/disco/NAT traversal is the major remaining transport-parity item.
 
