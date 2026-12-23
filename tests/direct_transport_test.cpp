@@ -179,6 +179,13 @@ void test_replay_window() {
   }
 }
 
+// Upstream needs a packet between five seconds after our last announcement and the
+// next one. The network lab shows what happens; this keeps the reason from being lost.
+void test_leaves_time_for_upstream() {
+  require(tailcat::DirectOptions{}.discovery_interval >= 5s + 1s + 200ms,
+          "one packet per second can miss the gap that upstream needs");
+}
+
 void test_host_addresses() {
   for (const auto& it : tailcat::host_addresses()) {
     require(it.port == 0U, "an address of this computer has a port");
@@ -703,6 +710,7 @@ int main() try {
       {"STUN address", test_stun_address},
       {"better path", test_better_path},
       {"replay window", test_replay_window},
+      {"leaves time for upstream", test_leaves_time_for_upstream},
       {"host addresses", test_host_addresses},
       {"finds and loses a path", test_finds_and_loses_path},
       {"peer starts again", test_peer_starts_again},

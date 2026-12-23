@@ -32,8 +32,11 @@ struct DirectOptions {
   // For tests: what to announce instead of this computer's own addresses, given
   // the ports of the IPv4 and IPv6 sockets.
   std::function<std::vector<HostUdpEndpoint>(std::uint16_t, std::uint16_t)> own_endpoints;
-  // How often to look for a path while there is none.
-  std::chrono::milliseconds discovery_interval{5000};
+  // How often to look for a path while there is none. Upstream announces its own
+  // addresses only when it sends something at least five seconds after it last
+  // looked for a path, and each announcement of ours makes it look. So this needs to
+  // be long enough for another packet in between, even with only one per second.
+  std::chrono::milliseconds discovery_interval{6500};
 };
 
 // Sends WireGuard packets straight to a peer over UDP when that works, and
