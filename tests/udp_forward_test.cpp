@@ -17,6 +17,7 @@
 #include <deque>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -34,6 +35,8 @@ using tailcat::HostUdpSocket;
 
 constexpr tailcat::Ip6Address kAddress = {0xfdU, 0x7aU, 0x11U, 0x5cU, 0xa1U, 0xe0U, 0U, 0U,
                                           0U,    0U,    0U,    0U,    0U,    0U,    0U, 1U};
+
+constexpr std::uint16_t kServedPort = 53U;
 
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
@@ -53,8 +56,10 @@ class Tunnel {
       : service_(HostUdpSocket::bind("127.0.0.1", 0)),
         port_(service_->port()),
         stack_(kAddress, [this](Bytes packet) { packets_.push_back(std::move(packet)); }),
-        served_({port_}, "127.0.0.1", limits),
-        forward_(kAddress, {{0U, port_}}, "127.0.0.1", limits) {}
+        served_(std::map<std::uint16_t, tailcat::HostTarget>{
+                    {kServedPort, {"127.0.0.1", port_, {}}}},
+                limits),
+        forward_(kAddress, {{0U, kServedPort}}, "127.0.0.1", limits) {}
 
   std::shared_ptr<HostUdpSocket> program() {
     return HostUdpSocket::connect("127.0.0.1", forward_.mappings().at(0).local_port);

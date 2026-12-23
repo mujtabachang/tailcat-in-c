@@ -259,6 +259,11 @@ std::shared_ptr<LwipTcpListener> TailcatServerDataPlane::listen(std::uint16_t po
   return impl_->stack.listen(port);
 }
 
+std::shared_ptr<LwipTcpListener> TailcatServerDataPlane::listen_where(
+    std::function<bool(std::uint16_t)> accepts) {
+  return impl_->stack.listen_where(std::move(accepts));
+}
+
 std::shared_ptr<LwipUdpSocket> TailcatServerDataPlane::bind_udp(
     std::uint16_t port) {
   return LwipUdpSocket::bind(port);

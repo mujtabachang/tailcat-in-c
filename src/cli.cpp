@@ -19,6 +19,7 @@
 #include "tailcat/protocol.hpp"
 #include "tailcat/rendezvous.hpp"
 #include "tailcat/saved_key.hpp"
+#include "tailcat/serve_spec.hpp"
 #include "tailcat/sftp_server.hpp"
 #include "tailcat/ssh_authorized_keys.hpp"
 #include "tailcat/ssh_command.hpp"
@@ -346,11 +347,8 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   std::optional<bool> psk_override;
   std::optional<std::vector<Key32>> allow_keys;
   std::string ssh_authorized_key_sources;
-  bool ssh_service = false;
-  bool no_auth_ssh_service = false;
   std::optional<FileService> files;
-  std::vector<std::uint16_t> ports;
-  std::vector<std::uint16_t> udp_ports;
+  ServeSpec spec;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto& arg = args[i];
     if (arg == "--psk=false") {
@@ -377,26 +375,25 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
       files = parse_files_flag(args[i]);
     } else if (arg.rfind("--files=", 0) == 0) {
       files = parse_files_flag(arg.substr(8U));
-    } else if (arg == "files") {
-      if (!files) files = parse_files_flag("");
-    } else if (arg == "ssh") {
-      ssh_service = true;
-    } else if (arg == "no-auth-ssh") {
-      no_auth_ssh_service = true;
     } else if (!arg.empty() && arg[0] == '-') {
       throw std::invalid_argument("unsupported serve option: " + arg);
     } else {
-      std::string_view port = arg;
-      auto& list = take_udp_suffix(port) ? udp_ports : ports;
-      list.push_back(parse_port(port));
+      add_serve_argument(spec, arg);
     }
   }
+  const bool ssh_service = spec.services.contains("ssh");
+  const bool no_auth_ssh_service = spec.services.contains("no-auth-ssh");
+  if (spec.services.contains("files") && !files) files = parse_files_flag("");
 
-  if (!ssh_service && !no_auth_ssh_service && !files && ports.empty() &&
-      udp_ports.empty()) {
+  if (!ssh_service && !no_auth_ssh_service && !files && !spec.serves_tcp() &&
+      spec.udp_targets.empty()) {
     throw std::invalid_argument(
         "serve requires ssh, no-auth-ssh, files, or one or more ports");
   }
+  for (const auto& [port, target] : spec.tcp_targets) {
+    if (!target.socket_path.empty()) check_socket_target(target);
+  }
+  if (spec.other_ports) check_socket_target(*spec.other_ports);
   if (ssh_service && no_auth_ssh_service) {
     throw std::invalid_argument(
         "the 'ssh' and 'no-auth-ssh' services cannot be served together");
@@ -413,10 +410,12 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
         "--ssh-authorized-keys requires the 'ssh' service");
   }
   const bool embedded_ssh_service = ssh_service || no_auth_ssh_service || files;
-  if (embedded_ssh_service &&
-      std::find(ports.begin(), ports.end(), 22U) != ports.end()) {
-    throw std::invalid_argument(
-        "cannot serve embedded SSH and forward TCP port 22 at the same time");
+  if (embedded_ssh_service) {
+    if (spec.tcp_targets.contains(22U)) {
+      throw std::invalid_argument(
+          "cannot serve embedded SSH and forward TCP port 22 at the same time");
+    }
+    spec.tcp_ports.reset(22U);  // Part of "all" or of a range.
   }
 
   auto server = make_server_bootstrap(psk_override, key_name);
@@ -449,8 +448,14 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     embedded_ssh =
         std::make_unique<EmbeddedSshServer>(data, std::move(options));
   }
-  if (!ports.empty()) forwarding = std::make_unique<ServedTcpPorts>(data, ports);
-  if (!udp_ports.empty()) udp_forwarding = std::make_unique<ServedUdpPorts>(udp_ports);
+  if (spec.serves_tcp()) {
+    forwarding = std::make_unique<ServedTcpPorts>(
+        data.listen_where([&spec](std::uint16_t port) { return spec.serves_tcp(port); }),
+        [&spec](std::uint16_t port) { return spec.tcp_target(port); }, verbose);
+  }
+  if (!spec.udp_targets.empty()) {
+    udp_forwarding = std::make_unique<ServedUdpPorts>(spec.udp_targets);
+  }
 
   if (files) {
     std::cerr << "# Serving files from " << files->directory << " ("
@@ -468,14 +473,11 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
                                           : "SFTP")
                 << " on Tailcat TCP port 22\n";
     }
-    if (forwarding) {
-      for (const auto port : forwarding->ports()) {
-        std::cerr << "# serving TCP " << port << " -> 127.0.0.1:" << port
-                  << '\n';
-      }
+    for (const auto& line : describe_served_tcp(spec)) {
+      std::cerr << "# serving TCP " << line << '\n';
     }
-    for (const auto port : udp_ports) {
-      std::cerr << "# serving UDP " << port << " -> 127.0.0.1:" << port << '\n';
+    for (const auto& [port, target] : spec.udp_targets) {
+      std::cerr << "# serving UDP " << port << " -> " << host_target_text(target) << '\n';
     }
   }
 
@@ -568,7 +570,7 @@ std::string usage() {
       << "Usage:\n"
       << "  tailcat [options]                         Listen for a pipe connection\n"
       << "  tailcat <tc-address|dns-name> [port]      Connect to a peer\n"
-      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|PORT[/udp])...\n"
+      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|all|PORTS|PORT:TARGET|SOCKET)...\n"
       << "                                             Serve SSH, files, and/or local ports\n"
       << "  tailcat ssh [-p PORT] [user@]<tc-address> [command ...]\n"
       << "                                             Run system OpenSSH through Tailcat\n"
@@ -589,6 +591,10 @@ std::string usage() {
       << "  tailcat socks ...                         Run a SOCKS proxy\n"
       << "  tailcat ping <tc-address|dns-name>        Probe a peer over DERP\n"
       << "  tailcat parse <tc-address>                Decode a tailcat address\n\n"
+      << "Served ports, also as lists such as 80,443:\n"
+      << "  8080, 8000-8010, all         TCP ports of this computer; add /udp for UDP\n"
+      << "  PORT:TARGET                  TARGET is a port, HOST:PORT, or Unix socket path\n"
+      << "  /PATH or unix:PATH           Unix socket for all ports not served otherwise\n\n"
       << "Serve options:\n"
       << "  --allow=NODEKEY,...          Allow only these authenticated Tailcat peers\n"
       << "  --psk=true|false             Include/omit the WireGuard PSK\n"

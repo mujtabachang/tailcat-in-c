@@ -24,6 +24,8 @@ class HostTcpStream {
 
   static std::shared_ptr<HostTcpStream> connect(const std::string& host,
                                                  std::uint16_t port);
+  // Connects to a Unix socket instead. It has no addresses to ask for.
+  static std::shared_ptr<HostTcpStream> connect_unix(const std::string& path);
 
   // Blocks until bytes arrive, EOF, or an error. Empty means EOF.
   std::vector<std::uint8_t> read_some(std::size_t max_bytes = 16U * 1024U);

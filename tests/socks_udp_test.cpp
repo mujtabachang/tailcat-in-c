@@ -18,6 +18,7 @@
 #include <deque>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -81,7 +82,8 @@ class Proxy {
   explicit Proxy(tailcat::UdpFlowLimits limits = {})
       : services_{HostUdpSocket::bind("127.0.0.1", 0), HostUdpSocket::bind("127.0.0.1", 0)},
         stack_(kAddress, [this](Bytes packet) { packets_.push_back(std::move(packet)); }),
-        served_({port(0), port(1)}),
+        served_(std::map<std::uint16_t, tailcat::HostTarget>{
+            {port(0), {"127.0.0.1", port(0), {}}}, {port(1), {"127.0.0.1", port(1), {}}}}),
         relay_(kAddress, "tcADDRESS", limits) {}
 
   std::uint16_t port(std::size_t service) const { return services_.at(service)->port(); }

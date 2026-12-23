@@ -200,9 +200,11 @@ add_library(tailcat_core STATIC
   src/lwip_udp.cpp
   src/data_plane.cpp
   src/host_relay.cpp
+  src/host_target.cpp
   src/host_tcp.cpp
   src/host_udp.cpp
   src/port_forward.cpp
+  src/serve_spec.cpp
   src/local_forward.cpp
   src/udp_forward.cpp
   src/socks_udp.cpp
@@ -320,6 +322,11 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_socks_udp_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_socks_udp COMMAND tailcat_socks_udp_tests)
     set_tests_properties(tailcat_socks_udp PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_serve_tests tests/serve_test.cpp)
+    target_link_libraries(tailcat_serve_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_serve COMMAND tailcat_serve_tests)
+    set_tests_properties(tailcat_serve PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_udp_forward_tests tests/udp_forward_test.cpp)
     target_link_libraries(tailcat_udp_forward_tests PRIVATE tailcat_core)

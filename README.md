@@ -20,7 +20,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
 | Upstream Go interoperability | ✅ | Live Go client→C++ server and C++ client→Go server tests against a pinned upstream revision |
 | Pipe/listen/connect | ✅ | Binary-safe stdin/stdout transport |
-| `serve`, `forward`, `browse` | ✅ | Host service exposure and local forwarding, for TCP and UDP ports |
+| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec`, `perf`, `exit-node` and several options remain |
 | `ping`, `parse`, `resolve` | ✅ | Native implementations |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
@@ -124,9 +124,23 @@ echo hello | tailcat tc...
 Expose host services. Ports are TCP unless they end in `/udp`:
 
 ```sh
-tailcat serve 8080 8443
+tailcat serve 8080 8443              # or 8080,8443
+tailcat serve 8000-8010              # a range
+tailcat serve all                    # every TCP port of this computer
 tailcat serve 53 53/udp
 ```
+
+A port can lead somewhere else: another local port, another host, or a Unix socket. A socket without a port gets the connections to all ports that are not served otherwise.
+
+```sh
+tailcat serve 80:3000
+tailcat serve 5432:db.lan:5432 8080:[fd7a::1]:80
+tailcat serve 2375:/var/run/docker.sock
+tailcat serve /run/app.sock          # unix:app.sock for a relative path
+tailcat serve 53:192.168.1.1:53/udp  # a numeric address or localhost for UDP
+```
+
+Clients can use everything you serve here, so `all` includes databases and admin pages that listen only on this computer. Restrict the clients with `--allow` where that matters.
 
 Connect or forward locally:
 

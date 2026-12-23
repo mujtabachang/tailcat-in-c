@@ -24,15 +24,14 @@ struct ServedUdpPorts::Impl {
   // The served port, then the client's address and port.
   using Key = std::tuple<std::uint16_t, Ip6Address, std::uint16_t>;
 
-  std::string host;
+  std::map<std::uint16_t, HostTarget> targets;
   std::map<std::uint16_t, std::shared_ptr<LwipUdpSocket>> tunnels;
   UdpFlowTable<Key, std::shared_ptr<HostUdpSocket>> flows;
 
-  Impl(const std::vector<std::uint16_t>& ports, std::string host_name, UdpFlowLimits limits)
-      : host(std::move(host_name)), flows(limits) {
-    for (const auto port : ports) {
+  Impl(std::map<std::uint16_t, HostTarget> served, UdpFlowLimits limits)
+      : targets(std::move(served)), flows(limits) {
+    for (const auto& [port, target] : targets) {
       if (port == 0U) throw std::invalid_argument("cannot serve UDP port zero");
-      if (tunnels.contains(port)) throw std::invalid_argument("duplicate served UDP port");
       tunnels.emplace(port, LwipUdpSocket::bind(port));
     }
   }
@@ -43,7 +42,10 @@ struct ServedUdpPorts::Impl {
         try {
           const auto& socket =
               flows.use({port, datagram->remote_address, datagram->remote_port},
-                        [&, port = port] { return HostUdpSocket::connect(host, port); });
+                        [&, port = port] {
+                          const auto& target = targets.at(port);
+                          return HostUdpSocket::connect(target.host, target.port);
+                        });
           (void)socket->send(datagram->payload);
         } catch (const std::exception&) {
           // Out of sockets. Drop the datagram, as a busy network would.
@@ -80,9 +82,8 @@ struct ServedUdpPorts::Impl {
   }
 };
 
-ServedUdpPorts::ServedUdpPorts(const std::vector<std::uint16_t>& ports, std::string host,
-                               UdpFlowLimits limits)
-    : impl_(std::make_unique<Impl>(ports, std::move(host), limits)) {}
+ServedUdpPorts::ServedUdpPorts(std::map<std::uint16_t, HostTarget> targets, UdpFlowLimits limits)
+    : impl_(std::make_unique<Impl>(std::move(targets), limits)) {}
 ServedUdpPorts::~ServedUdpPorts() = default;
 void ServedUdpPorts::poll() {
   impl_->to_host();
