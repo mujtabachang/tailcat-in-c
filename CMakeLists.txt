@@ -192,6 +192,8 @@ add_library(tailcat_core STATIC
   src/derp_http.cpp
   src/derp_reconnect.cpp
   src/derp_map.cpp
+  src/direct_transport.cpp
+  src/disco.cpp
   src/nearest_relay.cpp
   src/rendezvous.cpp
   src/wireguard_engine.cpp
@@ -199,6 +201,7 @@ add_library(tailcat_core STATIC
   src/lwip_stack.cpp
   src/lwip_udp.cpp
   src/data_plane.cpp
+  src/host_addresses.cpp
   src/host_relay.cpp
   src/host_target.cpp
   src/host_tcp.cpp
@@ -212,6 +215,7 @@ add_library(tailcat_core STATIC
   src/rooted_fs_windows.cpp
   src/sftp_server.cpp
   src/socket_bridge.cpp
+  src/stun.cpp
   src/client_session.cpp
   src/ls_command.cpp)
 target_include_directories(tailcat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -230,7 +234,7 @@ endif()
 
 if(WIN32)
   target_compile_definitions(tailcat_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_link_libraries(tailcat_core PUBLIC ws2_32 shell32 dnsapi)
+  target_link_libraries(tailcat_core PUBLIC ws2_32 iphlpapi shell32 dnsapi)
 else()
   target_link_libraries(tailcat_core PUBLIC resolv)
 endif()
@@ -285,6 +289,11 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_derp_reconnect_tests tests/derp_reconnect_test.cpp)
     target_link_libraries(tailcat_derp_reconnect_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_derp_reconnect COMMAND tailcat_derp_reconnect_tests)
+
+    add_executable(tailcat_direct_tests tests/direct_transport_test.cpp)
+    target_link_libraries(tailcat_direct_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_direct COMMAND tailcat_direct_tests)
+    set_tests_properties(tailcat_direct PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_nearest_relay_tests tests/nearest_relay_test.cpp)
     target_link_libraries(tailcat_nearest_relay_tests PRIVATE tailcat_core Threads::Threads)

@@ -9,6 +9,7 @@
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
 #include "tailcat/derp_reconnect.hpp"
+#include "tailcat/direct_transport.hpp"
 #include "tailcat/local_forward.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/protocol.hpp"
@@ -28,7 +29,6 @@ namespace tailcat {
 namespace {
 
 using namespace std::chrono_literals;
-constexpr std::string_view kDefaultDerpMap = "https://tailcat.dev/derpmap.json";
 
 std::uint16_t parse_forward_port(std::string_view text, bool allow_zero = false) {
   if (text.empty()) throw std::invalid_argument("empty forward port");
@@ -66,7 +66,7 @@ DerpRegion resolve_forward_region(const ConnInfo& info) {
   if (info.region_id == 0) {
     throw std::runtime_error("tailcat address contains no DERP region");
   }
-  return region_by_id(fetch_derp_map(std::string(kDefaultDerpMap)), info.region_id);
+  return region_by_id(fetch_derp_map(), info.region_id);
 }
 
 int run_forward_loop(std::string address_argument, std::string bind_address,
@@ -92,7 +92,8 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
   ReconnectingDerpTransport relay(derp, log_relay_change);
-  TailcatClientDataPlane data(relay, identity, std::move(info));
+  DirectTransport paths(relay, identity, direct_options(node, verbose));
+  TailcatClientDataPlane data(paths, identity, std::move(info));
   data.connect(15s);
   std::optional<LocalTcpForwarder> forwarder;
   if (!mappings.empty()) {

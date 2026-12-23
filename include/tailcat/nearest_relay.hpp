@@ -4,21 +4,11 @@
 
 #include "tailcat/derp_map.hpp"
 
-#include <array>
 #include <chrono>
 #include <cstdint>
-#include <span>
 #include <vector>
 
 namespace tailcat {
-
-using StunTransactionId = std::array<std::uint8_t, 12>;
-
-// The binding request that Tailscale's relays answer. They ignore requests
-// without this software name and a fingerprint.
-std::vector<std::uint8_t> make_stun_request(const StunTransactionId& id);
-// Whether the packet is a successful answer. Fills in the request it answers.
-bool parse_stun_response(std::span<const std::uint8_t> packet, StunTransactionId& id);
 
 struct RelayDelay {
   std::int64_t region_id = 0;

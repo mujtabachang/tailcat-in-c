@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -75,6 +76,11 @@ DerpRegion parse_region(const nlohmann::json& j, std::int64_t fallback_id) {
 }
 
 }  // namespace
+
+std::string default_derp_map_url() {
+  const char* url = std::getenv("TAILCAT_DERPMAP_URL");
+  return url != nullptr && *url != '\0' ? url : "https://tailcat.dev/derpmap.json";
+}
 
 DerpMap fetch_derp_map(const std::string& url) {
   ensure_curl();

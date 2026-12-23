@@ -44,6 +44,7 @@ class DerpHttpClient final : public DerpTransport {
                    const std::vector<std::uint8_t>& packet) override;
   void send_pong(const std::array<std::uint8_t, 8>& value) override;
   std::optional<DerpFrame> receive_for(std::chrono::milliseconds timeout) override;
+  void also_wait_for(std::vector<std::shared_ptr<HostUdpSocket>> sockets) override;
   DerpFrame receive();
 
  private:

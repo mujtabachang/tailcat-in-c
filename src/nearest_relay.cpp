@@ -4,6 +4,7 @@
 #include "tailcat/nearest_relay.hpp"
 
 #include "tailcat/host_udp.hpp"
+#include "tailcat/stun.hpp"
 
 #include <curl/curl.h>
 #include <sodium.h>
@@ -22,24 +23,6 @@ using Clock = std::chrono::steady_clock;
 using std::chrono::microseconds;
 using std::chrono::milliseconds;
 using Delays = std::map<std::int64_t, microseconds>;
-
-constexpr std::array<std::uint8_t, 4> kStunCookie{0x21, 0x12, 0xa4, 0x42};
-constexpr std::size_t kStunHeader = 20U;
-constexpr std::int64_t kDefaultStunPort = 3478;
-
-void append_u16(std::vector<std::uint8_t>& out, std::uint32_t value) {
-  out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xffU));
-  out.push_back(static_cast<std::uint8_t>(value & 0xffU));
-}
-
-std::uint32_t crc32(std::span<const std::uint8_t> data) {
-  std::uint32_t crc = 0xffffffffU;
-  for (const auto byte : data) {
-    crc ^= byte;
-    for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? 0xedb88320U : 0U);
-  }
-  return ~crc;
-}
 
 void keep_shortest(Delays& delays, std::int64_t region, microseconds delay) {
   const auto [it, added] = delays.emplace(region, delay);
@@ -202,34 +185,6 @@ Delays measure_over_https(const DerpMap& map, milliseconds timeout) {
 }
 
 }  // namespace
-
-std::vector<std::uint8_t> make_stun_request(const StunTransactionId& id) {
-  constexpr std::string_view software = "tailnode";
-  constexpr std::uint32_t fingerprint_size = 8U;
-  std::vector<std::uint8_t> out;
-  append_u16(out, 0x0001U);  // Binding request.
-  append_u16(out, 4U + static_cast<std::uint32_t>(software.size()) + fingerprint_size);
-  out.insert(out.end(), kStunCookie.begin(), kStunCookie.end());
-  out.insert(out.end(), id.begin(), id.end());
-  append_u16(out, 0x8022U);  // SOFTWARE.
-  append_u16(out, static_cast<std::uint32_t>(software.size()));
-  out.insert(out.end(), software.begin(), software.end());
-  const auto fingerprint = crc32(out) ^ 0x5354554eU;
-  append_u16(out, 0x8028U);  // FINGERPRINT.
-  append_u16(out, 4U);
-  append_u16(out, fingerprint >> 16U);
-  append_u16(out, fingerprint & 0xffffU);
-  return out;
-}
-
-bool parse_stun_response(std::span<const std::uint8_t> packet, StunTransactionId& id) {
-  if (packet.size() < kStunHeader || packet[0] != 0x01U || packet[1] != 0x01U ||
-      !std::equal(kStunCookie.begin(), kStunCookie.end(), packet.begin() + 4)) {
-    return false;
-  }
-  std::copy_n(packet.begin() + 8, id.size(), id.begin());
-  return true;
-}
 
 std::vector<RelayDelay> measure_relays(const DerpMap& map, RelayProbeTimeouts timeouts) {
   auto delays = measure_over_udp(map, timeouts.udp);

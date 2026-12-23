@@ -36,6 +36,8 @@ void curl_global_once() {
   });
 }
 
+constexpr std::size_t kMaxOtherSockets = 4U;
+
 std::string curl_error(CURLcode code) { return std::string(curl_easy_strerror(code)); }
 
 }  // namespace
@@ -51,6 +53,7 @@ struct DerpHttpClient::Impl {
   std::size_t receive_offset = 0U;  // Start of the first frame not yet taken.
   DerpTimeouts timeouts;
   Clock::time_point last_received{};
+  std::vector<std::shared_ptr<HostUdpSocket>> other_sockets;
 
   Impl(DerpNode n, NodeKeyPair i, std::string app, DerpTimeouts t)
       : node(std::move(n)), identity(std::move(i)), app_name(std::move(app)), timeouts(t) {}
@@ -97,7 +100,9 @@ struct DerpHttpClient::Impl {
 
   // Sleep until the relay socket is ready or the timeout passes. The wait is
   // capped because TLS may hold state that socket readiness does not show.
-  void wait_for_socket(bool readable, bool writable, std::chrono::milliseconds timeout) {
+  // Returns true if one of other_sockets has something to receive.
+  bool wait_for_socket(bool readable, bool writable, std::chrono::milliseconds timeout,
+                       const std::vector<std::shared_ptr<HostUdpSocket>>& others = {}) {
     constexpr std::chrono::milliseconds max_wait{20};
     curl_socket_t socket = CURL_SOCKET_BAD;
     const auto rc = curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &socket);
@@ -107,17 +112,29 @@ struct DerpHttpClient::Impl {
     const auto wait = static_cast<int>(
         std::clamp(timeout, std::chrono::milliseconds{1}, max_wait).count());
 #ifdef _WIN32
-    WSAPOLLFD descriptor{};
+    using Descriptor = WSAPOLLFD;
 #else
-    pollfd descriptor{};
+    using Descriptor = pollfd;
 #endif
-    descriptor.fd = socket;
-    descriptor.events = static_cast<short>((readable ? POLLIN : 0) | (writable ? POLLOUT : 0));
+    std::array<Descriptor, 1U + kMaxOtherSockets> descriptors{};
+    descriptors[0].fd = socket;
+    descriptors[0].events =
+        static_cast<short>((readable ? POLLIN : 0) | (writable ? POLLOUT : 0));
+    std::size_t count = 1U;
+    for (const auto& other : others) {
+      if (count == descriptors.size()) break;
+      descriptors[count].fd = static_cast<decltype(Descriptor::fd)>(other->native_handle());
+      descriptors[count].events = POLLIN;
+      ++count;
+    }
 #ifdef _WIN32
-    (void)WSAPoll(&descriptor, 1, wait);
+    (void)WSAPoll(descriptors.data(), static_cast<ULONG>(count), wait);
 #else
-    (void)::poll(&descriptor, 1, wait);
+    (void)::poll(descriptors.data(), static_cast<nfds_t>(count), wait);
 #endif
+    return std::any_of(descriptors.begin() + 1,
+                       descriptors.begin() + static_cast<std::ptrdiff_t>(count),
+                       [](const Descriptor& it) { return it.revents != 0; });
   }
 
   std::size_t buffered() const noexcept { return receive_buffer.size() - receive_offset; }
@@ -205,6 +222,7 @@ struct DerpHttpClient::Impl {
     return frame;
   }
 
+  // Returns false when the time is up or another socket has something.
   bool receive_some(std::optional<Clock::time_point> deadline) {
     for (;;) {
       if (receive_available()) return true;
@@ -214,7 +232,8 @@ struct DerpHttpClient::Impl {
         if (now >= *deadline) return false;
         wait = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now);
       }
-      wait_for_socket(true, false, wait);
+      if (deadline ? wait_for_socket(true, false, wait, other_sockets)
+                   : wait_for_socket(true, false, wait)) return false;
     }
   }
 
@@ -223,7 +242,6 @@ struct DerpHttpClient::Impl {
     const auto deadline = Clock::now() + timeout;
     for (;;) {
       if (auto frame = take_buffered_frame()) return frame;
-      if (Clock::now() >= deadline) return std::nullopt;
       if (!receive_some(deadline)) return std::nullopt;
     }
   }
@@ -326,6 +344,10 @@ void DerpHttpClient::send_pong(const std::array<std::uint8_t, 8>& value) {
 std::optional<DerpFrame> DerpHttpClient::receive_for(std::chrono::milliseconds timeout) {
   if (!impl_->is_connected) throw std::runtime_error("DERP client is not connected");
   return impl_->read_frame_for(timeout);
+}
+
+void DerpHttpClient::also_wait_for(std::vector<std::shared_ptr<HostUdpSocket>> sockets) {
+  impl_->other_sockets = std::move(sockets);
 }
 
 DerpFrame DerpHttpClient::receive() {

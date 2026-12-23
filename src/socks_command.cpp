@@ -8,6 +8,7 @@
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
 #include "tailcat/derp_reconnect.hpp"
+#include "tailcat/direct_transport.hpp"
 #include "tailcat/host_relay.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
@@ -35,7 +36,6 @@ namespace tailcat {
 namespace {
 
 using namespace std::chrono_literals;
-constexpr std::string_view kDefaultDerpMap = "https://tailcat.dev/derpmap.json";
 
 std::uint16_t parse_port(std::string_view text, bool allow_zero) {
   if (text.empty()) throw std::invalid_argument("empty SOCKS listen port");
@@ -75,7 +75,7 @@ DerpRegion resolve_region(const ConnInfo& info) {
   if (info.region_id == 0) {
     throw std::runtime_error("tailcat address contains no DERP region");
   }
-  return region_by_id(fetch_derp_map(std::string(kDefaultDerpMap)), info.region_id);
+  return region_by_id(fetch_derp_map(), info.region_id);
 }
 
 std::vector<std::uint8_t> read_exact(const std::shared_ptr<HostTcpStream>& stream,
@@ -413,7 +413,8 @@ int run_socks_command(const std::vector<std::string>& args, bool verbose,
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
   ReconnectingDerpTransport relay(derp, log_relay_change);
-  TailcatClientDataPlane data(relay, identity, std::move(info));
+  DirectTransport paths(relay, identity, direct_options(node, verbose));
+  TailcatClientDataPlane data(paths, identity, std::move(info));
   data.connect(15s);
 
   const auto bind = parse_socks_listen_address(listen);

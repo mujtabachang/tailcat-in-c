@@ -30,7 +30,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | `cp` | ✅ | System `scp` over SFTP through Tailcat |
 | `files`, `recv`, `ls` | ✅ | Rooted SFTP service with read-only, read-write, and write-only drop-box modes; native SFTP listing |
 | Exit-node forwarding | ❌ | Arbitrary destination TCP/UDP forwarding is not implemented yet |
-| Direct NAT traversal | ❌ | Encrypted traffic currently stays DERP-relayed; STUN/disco/direct UDP path upgrade remains |
+| Direct NAT traversal | 🟡 | STUN, disco and direct UDP over IPv4 and IPv6, compatible with upstream; the relay carries traffic until a path works and takes over if it stops. No port mapping (UPnP, NAT-PMP, PCP) yet |
 
 `✅` means the native path exists and has automated coverage. `🟡` means useful functionality exists but upstream parity is incomplete. `❌` is intentionally not presented as implemented.
 
@@ -219,9 +219,11 @@ The shipped program is C/C++. CMake pins the native dependencies used by the imp
 
 A new server measures the delay to each relay and uses the nearest one. `genkey` does the same once and saves the result, so the key's address stays valid; `--region` picks another relay. Keys made by 0.2.0-beta.3 or earlier without `--region` keep the relay that their address names.
 
-DERP currently carries rendezvous and encrypted peer packets. WireGuard provides end-to-end encryption; DERP sees ciphertext. Direct STUN/disco/NAT traversal is the major remaining transport-parity item.
+Connections start through the relay. Both sides then tell each other their addresses and try to connect directly over UDP, also through NATs. If that works, traffic goes straight to the other side, usually within seconds; if it stops working, traffic returns to the relay. WireGuard encrypts everything end to end either way, so a relay only sees ciphertext. `--verbose` shows when the path changes.
 
-The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat reference and verifies both cross-language directions on separate GitHub runners. `.github/workflows/ssh-interop.yml` separately exercises the embedded C++ SSH server, including remote exec, file copies and listings, SSH public-key authentication, and a Unix PTY session.
+Some NATs prevent a direct path, mainly those that use a different port for each destination, and so do firewalls that block UDP. Then all traffic uses the relay. Set `TS_DEBUG_NEVER_DIRECT_UDP=true` to always use the relay, for example because the other side should not learn your IP address. To use relays of your own, set `TAILCAT_DERPMAP_URL` to the URL of their DERP map.
+
+The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat reference and verifies both cross-language directions on separate GitHub runners. `.github/workflows/ssh-interop.yml` separately exercises the embedded C++ SSH server, including remote exec, file copies and listings, SSH public-key authentication, and a Unix PTY session. `.github/workflows/nat-lab.yml` tests direct connections, also with upstream, on simulated networks with NATs and firewalls.
 
 ## Releases
 

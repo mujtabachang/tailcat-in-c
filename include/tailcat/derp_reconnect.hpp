@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,15 +40,20 @@ class ReconnectingDerpTransport final : public DerpTransport {
                    const std::vector<std::uint8_t>& packet) override;
   void send_pong(const std::array<std::uint8_t, 8>& value) override;
 
-  // While disconnected, a call that makes an attempt can exceed timeout by the
-  // time the attempt takes.
+  // Attempts to connect run on another thread, so this keeps to its timeout.
   std::optional<DerpFrame> receive_for(std::chrono::milliseconds timeout) override;
   std::uint64_t reconnects() const noexcept override { return reconnects_; }
+  void also_wait_for(std::vector<std::shared_ptr<HostUdpSocket>> sockets) override;
 
  private:
+  // Whether the connection can be used. During an attempt it belongs to the
+  // other thread.
+  bool usable() const { return !attempt_.valid() && client_.connected(); }
   void lost(const std::string& reason);
-  void reconnect();
+  void start_attempt();
+  void finish_attempt();
   void back_off();
+  void wait_for(std::chrono::milliseconds timeout);
 
   DerpHttpClient& client_;
   Log log_;
@@ -55,6 +62,10 @@ class ReconnectingDerpTransport final : public DerpTransport {
   std::chrono::steady_clock::time_point next_attempt_{};
   std::string last_failure_;
   std::uint64_t reconnects_ = 0U;
+  std::vector<std::shared_ptr<HostUdpSocket>> other_sockets_;
+  // The attempt that is running. Its result is empty, or why it failed. Last, so
+  // that destruction waits for it first.
+  std::future<std::string> attempt_;
 };
 
 // Prints the messages of ReconnectingDerpTransport to stderr.
