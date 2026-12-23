@@ -7,6 +7,7 @@
 #include "tailcat/derp_map.hpp"
 #include "tailcat/forward_command.hpp"
 #include "tailcat/ls_command.hpp"
+#include "tailcat/nearest_relay.hpp"
 #include "tailcat/protocol.hpp"
 #include "tailcat/saved_key.hpp"
 #include "tailcat/socks_command.hpp"
@@ -47,7 +48,9 @@ std::string lower_ascii(std::string value) {
 }
 
 std::int64_t resolve_region_argument(std::string_view value, const DerpMap& map) {
-  if (value.empty() || value == "auto") return select_derp_region(map).region_id;
+  if (value.empty() || value == "auto") {
+    return nearest_derp_region(map, measure_relays(map)).region_id;
+  }
   bool numeric = true;
   for (const char c : value) {
     if (!std::isdigit(static_cast<unsigned char>(c))) {
@@ -165,11 +168,9 @@ int run_genkey(const std::vector<std::string>& args) {
   }
 
   const auto map = fetch_derp_map();
-  const bool explicit_region = !region_arg.empty() && region_arg != "auto";
   const auto selected_region_id = resolve_region_argument(region_arg, map);
-  const auto persisted_region_id =
-      (explicit_region || fixed_region || embed_derp_map) ? selected_region_id : 0;
-  const auto saved = new_saved_tailcat_key(use_psk, persisted_region_id);
+  // Always save the region, because the address printed below names it.
+  const auto saved = new_saved_tailcat_key(use_psk, selected_region_id);
   save_tailcat_key(key_name, saved);
 
   ConnInfo info;

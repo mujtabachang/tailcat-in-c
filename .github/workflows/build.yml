@@ -34,4 +34,4 @@ jobs:
         # something this job did not see.
         shell: bash
         timeout-minutes: 10
-        run: ctest --preset ${{ matrix.preset }} --timeout 180
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure --timeout 180

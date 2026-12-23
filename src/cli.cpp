@@ -10,6 +10,7 @@
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/nearest_relay.hpp"
 #include "tailcat/embedded_ssh.hpp"
 #include "tailcat/extra_commands.hpp"
 #include "tailcat/forward_command.hpp"
@@ -223,11 +224,13 @@ struct ServerBootstrap {
   ConnInfo info;
   std::string address;
   std::string saved_key_name;
+  std::vector<RelayDelay> relay_delays;  // Empty if the relay was already decided.
 };
 
 ServerBootstrap make_server_bootstrap(std::optional<bool> psk_override,
                                       const std::string& requested_key) {
   ServerBootstrap out;
+  bool find_nearest = true;
   std::int64_t saved_region = 0;
   std::string key_name = requested_key;
   if (key_name.empty() && saved_tailcat_key_exists("default")) key_name = "default";
@@ -237,6 +240,9 @@ ServerBootstrap make_server_bootstrap(std::optional<bool> psk_override,
     out.identity = saved.identity;
     out.psk = saved.preshared_key;
     saved_region = saved.region_id;
+    // Upstream saves -1 to look for the nearest relay at each start. Older keys
+    // of ours have no region, and their addresses name the first one.
+    find_nearest = saved_region < 0;
     out.saved_key_name = key_name;
     if (psk_override && !*psk_override) out.psk.reset();
     if (psk_override && *psk_override && !out.psk) {
@@ -250,8 +256,12 @@ ServerBootstrap make_server_bootstrap(std::optional<bool> psk_override,
   out.disco = derive_disco_key(out.identity.private_key);
 
   const auto map = fetch_derp_map();
-  out.region = saved_region != 0 ? region_by_id(map, saved_region)
-                                 : select_derp_region(map);
+  if (find_nearest) {
+    out.relay_delays = measure_relays(map);
+    out.region = nearest_derp_region(map, out.relay_delays);
+  } else {
+    out.region = saved_region != 0 ? region_by_id(map, saved_region) : select_derp_region(map);
+  }
   out.node = primary_derp_node(out.region);
   out.info.server_public = out.identity.public_key;
   out.info.server_disco_public = out.disco.public_key;
@@ -272,7 +282,13 @@ void log_server_address(const ServerBootstrap& server, bool verbose) {
     std::cerr << "# using saved identity "
               << resolve_tailcat_key_path(server.saved_key_name) << '\n';
   }
-  if (verbose) std::cerr << "# DERP relay " << server.node.host_name << '\n';
+  if (verbose) {
+    std::cerr << "# DERP relay " << server.node.host_name << '\n';
+    for (const auto& relay : server.relay_delays) {
+      std::cerr << "# relay region " << relay.region_id << " answered in "
+                << std::chrono::round<std::chrono::milliseconds>(relay.delay).count() << " ms\n";
+    }
+  }
   if (!server.psk) {
     std::cerr << "# ⚠️ WARNING: serving without a WireGuard PSK\n";
   }
