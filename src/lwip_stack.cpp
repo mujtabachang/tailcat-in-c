@@ -19,6 +19,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,8 @@ ip6_addr_t to_lwip(const Ip6Address& bytes) {
 }
 
 std::string lwip_error(err_t err) {
+  if (err == ERR_RST) return "the other side refused or reset the connection";
+  if (err == ERR_ABRT) return "the connection was aborted, or the other side did not answer";
   return std::string("lwIP error ") + std::to_string(static_cast<int>(err));
 }
 
@@ -52,6 +55,7 @@ std::string lwip_error(err_t err) {
 
 struct LwipTcpStream::Impl {
   tcp_pcb* pcb = nullptr;
+  std::uint16_t local_port = 0;
   bool is_connected = false;
   bool is_eof = false;
   bool is_failed = false;
@@ -158,6 +162,7 @@ void configure_stream(const std::shared_ptr<LwipTcpStream::Impl>& stream) {
 struct LwipTcpListener::Impl {
   tcp_pcb* pcb = nullptr;
   std::uint16_t bound_port = 0;
+  std::function<bool(std::uint16_t)> accepts;  // Only for listen_where().
   std::deque<std::shared_ptr<LwipTcpStream::Impl>> accepted;
 
   ~Impl() { close(); }
@@ -183,6 +188,7 @@ err_t listener_accept(void* arg, tcp_pcb* new_pcb, err_t err) {
 
   auto stream = std::make_shared<LwipTcpStream::Impl>();
   stream->pcb = new_pcb;
+  stream->local_port = new_pcb->local_port;
   stream->is_connected = true;
   configure_stream(stream);
   listener->accepted.push_back(std::move(stream));
@@ -196,9 +202,28 @@ struct LwipStack::Impl {
   SendIp send_ip;
   netif interface{};
   bool added = false;
+  std::weak_ptr<LwipTcpListener::Impl> many_ports;
 
   Impl(Ip6Address address, SendIp sender)
       : local(address), send_ip(std::move(sender)) {}
+
+  // lwIP listeners have one port each. This gives the listener for many ports the
+  // one that the packet asks for, or else a port that the packet cannot match.
+  void choose_listening_port(std::span<const std::uint8_t> packet) {
+    const auto listener = many_ports.lock();
+    if (!listener || listener->pcb == nullptr) return;
+    constexpr std::size_t kIpHeader = 40U;
+    constexpr std::uint8_t kTcp = 6U;
+    if (packet.size() < kIpHeader + 4U || packet[6] != kTcp) return;
+    const auto port =
+        static_cast<u16_t>((packet[kIpHeader + 2U] << 8U) | packet[kIpHeader + 3U]);
+    bool taken = port == 0U;
+    for (const auto* other = tcp_listen_pcbs.pcbs; other != nullptr; other = other->next) {
+      taken = taken || (other != listener->pcb && other->local_port == port);
+    }
+    listener->pcb->local_port =
+        !taken && listener->accepts(port) ? port : static_cast<u16_t>(~port);
+  }
 
   static err_t initialize_netif(netif* n) {
     if (n == nullptr || n->state == nullptr) return ERR_ARG;
@@ -232,6 +257,7 @@ bool LwipTcpStream::eof() const noexcept { return impl_->is_eof; }
 bool LwipTcpStream::failed() const noexcept { return impl_->is_failed; }
 const std::string& LwipTcpStream::error() const noexcept { return impl_->error_message; }
 std::size_t LwipTcpStream::buffered() const noexcept { return impl_->received.size(); }
+std::uint16_t LwipTcpStream::local_port() const noexcept { return impl_->local_port; }
 
 std::size_t LwipTcpStream::write(std::span<const std::uint8_t> data) {
   if (impl_->pcb == nullptr || !impl_->is_connected || impl_->write_closed) return 0U;
@@ -352,6 +378,28 @@ std::shared_ptr<LwipTcpListener> LwipStack::listen(std::uint16_t port) {
   return std::shared_ptr<LwipTcpListener>(new LwipTcpListener(std::move(listener)));
 }
 
+std::shared_ptr<LwipTcpListener> LwipStack::listen_where(
+    std::function<bool(std::uint16_t)> accepts) {
+  if (!accepts) throw std::invalid_argument("a port filter is required");
+  if (!impl_->many_ports.expired()) {
+    throw std::runtime_error("the stack already has a listener for many ports");
+  }
+  auto listener = std::make_shared<LwipTcpListener::Impl>();
+  listener->accepts = std::move(accepts);
+  auto* pcb = tcp_new_ip_type(IPADDR_TYPE_V6);
+  if (pcb == nullptr) throw std::runtime_error("tcp_new_ip_type failed");
+  auto* listening = tcp_listen(pcb);
+  if (listening == nullptr) {
+    tcp_abort(pcb);
+    throw std::runtime_error("tcp_listen failed");
+  }
+  listener->pcb = listening;
+  tcp_arg(listening, listener.get());
+  tcp_accept(listening, listener_accept);
+  impl_->many_ports = listener;
+  return std::shared_ptr<LwipTcpListener>(new LwipTcpListener(std::move(listener)));
+}
+
 std::shared_ptr<LwipTcpStream> LwipStack::connect(const Ip6Address& remote,
                                                   std::uint16_t port) {
   auto stream = std::make_shared<LwipTcpStream::Impl>();
@@ -368,6 +416,7 @@ std::shared_ptr<LwipTcpStream> LwipStack::connect(const Ip6Address& remote,
     stream->abort();
     throw std::runtime_error("tcp_connect: " + lwip_error(err));
   }
+  stream->local_port = stream->pcb->local_port;
   return std::shared_ptr<LwipTcpStream>(new LwipTcpStream(std::move(stream)));
 }
 
@@ -384,6 +433,7 @@ void LwipStack::input_ip(std::span<const std::uint8_t> packet) {
     pbuf_free(p);
     throw std::runtime_error("pbuf_take failed");
   }
+  impl_->choose_listening_port(packet);
   // ip6_input consumes p regardless of whether the packet is accepted.
   (void)ip6_input(p, &impl_->interface);
 }

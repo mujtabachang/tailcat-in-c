@@ -30,6 +30,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -40,6 +41,11 @@ namespace {
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 using SocketLength = int;
+// As in afunix.h, which older SDKs lack.
+struct sockaddr_un {
+  ADDRESS_FAMILY sun_family;
+  char sun_path[108];
+};
 
 int last_socket_error() noexcept { return WSAGetLastError(); }
 bool interrupted(int error) noexcept { return error == WSAEINTR; }
@@ -125,6 +131,26 @@ NativeSocket connect_socket(const std::string& host, std::uint16_t port) {
     throw std::runtime_error(socket_error("connect", last_error));
   }
   return result;
+}
+
+NativeSocket connect_unix_socket(const std::string& path) {
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(address.sun_path)) {
+    throw std::runtime_error("the path of a Unix socket is too long: " + path);
+  }
+  std::copy(path.begin(), path.end(), address.sun_path);
+  const auto socket = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (socket == kInvalidSocket) {
+    throw std::runtime_error(socket_error("socket", last_socket_error()));
+  }
+  if (!connect_native(socket, reinterpret_cast<const sockaddr*>(&address),
+                      static_cast<SocketLength>(sizeof(address)))) {
+    const int error = last_socket_error();
+    close_socket(socket);
+    throw std::runtime_error(socket_error("connect", error));
+  }
+  return socket;
 }
 
 // Reads the address of one end of a connection with getsockname or getpeername.
@@ -248,6 +274,11 @@ std::shared_ptr<HostTcpStream> HostTcpStream::connect(const std::string& host,
                                                       std::uint16_t port) {
   return std::shared_ptr<HostTcpStream>(
       new HostTcpStream(std::make_unique<Impl>(connect_socket(host, port))));
+}
+
+std::shared_ptr<HostTcpStream> HostTcpStream::connect_unix(const std::string& path) {
+  return std::shared_ptr<HostTcpStream>(
+      new HostTcpStream(std::make_unique<Impl>(connect_unix_socket(path))));
 }
 
 std::vector<std::uint8_t> HostTcpStream::read_some(std::size_t max_bytes) {

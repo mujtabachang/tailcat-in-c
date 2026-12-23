@@ -27,6 +27,8 @@ class LwipTcpStream {
   bool failed() const noexcept;
   const std::string& error() const noexcept;
   std::size_t buffered() const noexcept;
+  // The port of this side.
+  std::uint16_t local_port() const noexcept;
 
   // Queue up to the currently available TCP send-buffer capacity. Returns the
   // number accepted by lwIP; callers can retry the remainder after poll().
@@ -71,6 +73,9 @@ class LwipStack {
 
   const Ip6Address& local_address() const noexcept;
   std::shared_ptr<LwipTcpListener> listen(std::uint16_t port);
+  // Listens on every port that `accepts` returns true for, unless the port has a
+  // listener of its own. A stack can have one listener of this kind.
+  std::shared_ptr<LwipTcpListener> listen_where(std::function<bool(std::uint16_t)> accepts);
   std::shared_ptr<LwipTcpStream> connect(const Ip6Address& remote, std::uint16_t port);
 
   // Inject one fully formed IPv6 packet from the encrypted Tailcat tunnel.

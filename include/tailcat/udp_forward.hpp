@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include "tailcat/host_target.hpp"
 #include "tailcat/ip.hpp"
 #include "tailcat/udp_flow_table.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,12 +25,13 @@ struct UdpForwardMapping {
   std::uint16_t remote_port = 0;
 };
 
-// Serves UDP ports of this host to Tailcat clients. Each client socket gets its
+// Passes the datagrams that Tailcat clients send to the served UDP ports on to
+// their targets, which need numeric addresses. Each client socket gets its
 // own host socket, so that the local service can tell clients apart.
 // The Tailcat data plane must outlive this object.
 class ServedUdpPorts {
  public:
-  explicit ServedUdpPorts(const std::vector<std::uint16_t>& ports, std::string host = "127.0.0.1",
+  explicit ServedUdpPorts(std::map<std::uint16_t, HostTarget> targets,
                           UdpFlowLimits limits = {});
   ~ServedUdpPorts();
   ServedUdpPorts(const ServedUdpPorts&) = delete;

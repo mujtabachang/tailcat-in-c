@@ -72,6 +72,8 @@ class TailcatServerDataPlane {
   TailcatServerDataPlane& operator=(const TailcatServerDataPlane&) = delete;
 
   std::shared_ptr<LwipTcpListener> listen(std::uint16_t port);
+  // See LwipStack::listen_where().
+  std::shared_ptr<LwipTcpListener> listen_where(std::function<bool(std::uint16_t)> accepts);
   std::shared_ptr<LwipUdpSocket> bind_udp(std::uint16_t port);
   bool pump_for(std::chrono::milliseconds timeout);
 
