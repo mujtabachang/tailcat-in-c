@@ -205,11 +205,11 @@ std::shared_ptr<HostUdpSocket> HostUdpSocket::connect(const std::string& host,
   return std::shared_ptr<HostUdpSocket>(new HostUdpSocket(std::make_unique<Impl>(socket)));
 }
 
-std::uint16_t HostUdpSocket::port() const noexcept {
+HostUdpEndpoint HostUdpSocket::local_endpoint() const noexcept {
   sockaddr_storage address{};
   socklen_t size = sizeof(address);
-  if (::getsockname(impl_->socket, reinterpret_cast<sockaddr*>(&address), &size) != 0) return 0U;
-  return from_native(address).port;
+  if (::getsockname(impl_->socket, reinterpret_cast<sockaddr*>(&address), &size) != 0) return {};
+  return from_native(address);
 }
 
 bool HostUdpSocket::send(std::span<const std::uint8_t> payload) noexcept {

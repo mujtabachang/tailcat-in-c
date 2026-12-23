@@ -24,7 +24,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | `ping`, `parse`, `resolve` | ✅ | Native implementations |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
-| SOCKS5 | 🟡 | TCP CONNECT through a fixed Tailcat peer works; UDP ASSOCIATE and full upstream destination behavior remain |
+| SOCKS5 | 🟡 | TCP CONNECT and UDP ASSOCIATE to a fixed Tailcat server work; other `tc...` addresses and exit-node destinations remain |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
 | Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, SFTP, Unix PTY/window resize; Windows ConPTY remains |
 | `cp` | ✅ | System `scp` over SFTP through Tailcat |
@@ -138,6 +138,13 @@ tailcat forward tc... 1053:53/udp
 ```
 
 UDP ports of `serve` and `forward` are an addition of this project: upstream's own commands reach a UDP port only through its `socks` proxy. Each local program that sends gets its own flow, which ends after two minutes without traffic. As with any UDP, datagrams can be lost, for example while the relay connection is down. Keep them at or below 1232 bytes when the other side is upstream Tailcat, which drops larger ones.
+
+Reach any TCP or UDP port of the server through a SOCKS5 proxy, under the name `server.tailcat`:
+
+```sh
+tailcat socks --listen=1080 tc...
+curl --proxy socks5h://127.0.0.1:1080 http://server.tailcat:8080/
+```
 
 Open a remote HTTP service:
 

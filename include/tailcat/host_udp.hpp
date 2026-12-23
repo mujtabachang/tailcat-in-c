@@ -48,7 +48,8 @@ class HostUdpSocket {
   static std::shared_ptr<HostUdpSocket> bind(const std::string& host, std::uint16_t port);
   static std::shared_ptr<HostUdpSocket> connect(const std::string& host, std::uint16_t port);
 
-  std::uint16_t port() const noexcept;
+  HostUdpEndpoint local_endpoint() const noexcept;
+  std::uint16_t port() const noexcept { return local_endpoint().port; }
   bool send(std::span<const std::uint8_t> payload) noexcept;
   bool send_to(const HostUdpEndpoint& to, std::span<const std::uint8_t> payload) noexcept;
   std::optional<HostUdpDatagram> receive();

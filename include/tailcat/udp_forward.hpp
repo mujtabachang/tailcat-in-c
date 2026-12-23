@@ -3,8 +3,8 @@
 #pragma once
 
 #include "tailcat/ip.hpp"
+#include "tailcat/udp_flow_table.hpp"
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,14 +21,6 @@ bool take_udp_suffix(std::string_view& port);
 struct UdpForwardMapping {
   std::uint16_t local_port = 0;
   std::uint16_t remote_port = 0;
-};
-
-// UDP has no connections, so a flow (one client socket talking to one port)
-// ends when it has been quiet for a while. A new flow beyond the limit replaces
-// the one that has been quiet longest: DNS clients use a new port per question.
-struct UdpFlowLimits {
-  std::size_t flows = 256;
-  std::chrono::milliseconds idle = std::chrono::minutes(2);  // As upstream.
 };
 
 // Serves UDP ports of this host to Tailcat clients. Each client socket gets its

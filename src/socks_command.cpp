@@ -12,8 +12,10 @@
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
 #include "tailcat/saved_key.hpp"
+#include "tailcat/socks_udp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cctype>
 #include <cstddef>
@@ -50,13 +52,6 @@ bool decimal_only(std::string_view value) {
          std::all_of(value.begin(), value.end(), [](unsigned char c) {
            return std::isdigit(c) != 0;
          });
-}
-
-std::string lower_ascii(std::string value) {
-  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return value;
 }
 
 NodeKeyPair client_identity(std::string_view key_name) {
@@ -107,6 +102,7 @@ class SocksProxy {
              std::uint16_t bind_port, std::string server_address)
       : data_(data),
         server_address_(std::move(server_address)),
+        udp_(data.server_address(), server_address_),
         listener_(std::make_shared<HostTcpListener>(
             HostTcpListener::listen(bind_host, bind_port))),
         accepted_(std::make_shared<AcceptedQueue>()),
@@ -154,6 +150,7 @@ class SocksProxy {
     accept_new();
     adopt_handshakes();
     for (auto& connection : connections_) service(connection);
+    udp_.poll();
     connections_.erase(
         std::remove_if(connections_.begin(), connections_.end(),
                        [](const Connection& c) { return c.finished; }),
@@ -176,6 +173,7 @@ class SocksProxy {
   struct HandshakeQueue {
     std::mutex mutex;
     std::deque<HandshakeResult> ready;
+    std::deque<std::shared_ptr<SocksUdpAssociation>> udp;
     bool stopped = false;
   };
 
@@ -209,7 +207,8 @@ class SocksProxy {
         if (header[0] != 0x05U || header[2] != 0x00U) {
           throw std::runtime_error("invalid SOCKS5 request");
         }
-        if (header[1] != 0x01U) {
+        const bool udp = header[1] == 0x03U;
+        if (header[1] != 0x01U && !udp) {
           socks_reply(host, 0x07U);
           host->close();
           return;
@@ -238,14 +237,28 @@ class SocksProxy {
         const auto port = static_cast<std::uint16_t>(
             (static_cast<std::uint16_t>(port_bytes[0]) << 8U) |
             static_cast<std::uint16_t>(port_bytes[1]));
+        if (udp) {
+          // The address is where the client expects to send from. Most do not
+          // know it yet and send zeros, so it is not used, as upstream.
+          const auto association = SocksUdpAssociation::open(host);
+          {
+            std::lock_guard<std::mutex> lock(queue->mutex);
+            if (queue->stopped) {
+              host->close();
+              return;
+            }
+            queue->udp.push_back(association);
+          }
+          association->wait();
+          return;
+        }
         if (port == 0U) {
           socks_reply(host, 0x01U);
           host->close();
           return;
         }
 
-        const auto lowered = lower_ascii(target_host);
-        if (lowered != "server.tailcat" && target_host != server_address) {
+        if (!is_socks_server_name(target_host, server_address)) {
           socks_reply(host, 0x04U);
           host->close();
           return;
@@ -281,10 +294,13 @@ class SocksProxy {
 
   void adopt_handshakes() {
     std::deque<HandshakeResult> ready;
+    std::deque<std::shared_ptr<SocksUdpAssociation>> udp;
     {
       std::lock_guard<std::mutex> lock(handshakes_->mutex);
       ready.swap(handshakes_->ready);
+      udp.swap(handshakes_->udp);
     }
+    for (auto& association : udp) udp_.add(std::move(association));
     while (!ready.empty()) {
       auto item = std::move(ready.front());
       ready.pop_front();
@@ -330,6 +346,7 @@ class SocksProxy {
 
   TailcatClientDataPlane& data_;
   std::string server_address_;
+  SocksUdpRelay udp_;
   std::string bind_host_;
   std::shared_ptr<HostTcpListener> listener_;
   std::shared_ptr<AcceptedQueue> accepted_;
