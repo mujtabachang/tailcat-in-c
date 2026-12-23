@@ -211,7 +211,7 @@ The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat ref
 
 ## Releases
 
-The repository version is stored in [VERSION](VERSION). A version change on `main` runs the release workflow, which builds, tests, installs, and version-checks Linux x86_64, macOS arm64, and Windows x86_64 artifacts before publishing a GitHub Release and `SHA256SUMS`.
+The repository version is stored in [VERSION](VERSION). A version change on `main` runs the release workflow, which builds, tests, installs, and version-checks Linux x86_64 and Windows x86_64 artifacts before publishing a GitHub Release and `SHA256SUMS`. A script adds the macOS arm64 download, built on a Mac.
 
 See [RELEASING.md](RELEASING.md) for the release policy.
 
