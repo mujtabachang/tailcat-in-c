@@ -190,6 +190,21 @@ void test_service_restarts() {
   require(tunnel.ask(*program, bytes("back")) == bytes("back"), "did not find the service again");
 }
 
+void test_every_address() {
+  const auto any = HostUdpSocket::bind("", 0);
+  const auto program = HostUdpSocket::connect("127.0.0.1", any->port());
+  require(program->send(bytes("hello")), "could not send over IPv4");
+  HostUdpSocket* waiting = any.get();
+  (void)HostUdpSocket::wait_readable({&waiting, 1U}, 1000ms);
+  const auto question = any->receive();
+  require(question && question->payload == bytes("hello"), "an open port refused IPv4");
+  require(any->send_to(question->source, bytes("back")), "could not answer over IPv4");
+  waiting = program.get();
+  (void)HostUdpSocket::wait_readable({&waiting, 1U}, 1000ms);
+  const auto answer = program->receive();
+  require(answer && answer->payload == bytes("back"), "no answer over IPv4");
+}
+
 }  // namespace
 
 int main() try {
@@ -200,6 +215,7 @@ int main() try {
   test_quiet_flows_end();
   test_newest_flows_win();
   test_service_restarts();
+  test_every_address();
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "udp_forward_test: " << e.what() << '\n';

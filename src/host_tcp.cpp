@@ -194,6 +194,12 @@ NativeSocket listen_socket(const std::string& host, std::uint16_t port) {
 #else
     (void)setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #endif
+    if (address->ai_family == AF_INET6) {
+      // "Every address" includes IPv4. Windows leaves it out unless asked.
+      const int v6only = 0;
+      (void)setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY,
+                       reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+    }
     const auto len = static_cast<SocketLength>(address->ai_addrlen);
     if (::bind(socket, address->ai_addr, len) == 0 && ::listen(socket, 64) == 0) {
       result = socket;

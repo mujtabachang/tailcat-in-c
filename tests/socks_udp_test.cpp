@@ -286,17 +286,26 @@ void test_addresses() {
 
 }  // namespace
 
-int main() try {
-  tailcat::initialize_platform();
-  test_names();
-  test_answers_name_their_target();
-  test_bad_datagrams_are_dropped();
-  test_only_the_client_may_send();
-  test_tcp_connection_ends_association();
-  test_quiet_flows_end();
-  test_addresses();
-  return 0;
-} catch (const std::exception& e) {
-  std::cerr << "socks_udp_test: " << e.what() << '\n';
-  std::_Exit(1);
+int main() {
+  const std::vector<std::pair<const char*, void (*)()>> tests = {
+      {"names", test_names},
+      {"answers name their target", test_answers_name_their_target},
+      {"bad datagrams are dropped", test_bad_datagrams_are_dropped},
+      {"only the client may send", test_only_the_client_may_send},
+      {"TCP connection ends association", test_tcp_connection_ends_association},
+      {"quiet flows end", test_quiet_flows_end},
+      {"addresses", test_addresses},
+  };
+  const char* current = "start";
+  try {
+    tailcat::initialize_platform();
+    for (const auto& [name, test] : tests) {
+      current = name;
+      test();
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "socks_udp_test: " << current << ": " << e.what() << '\n';
+    std::_Exit(1);
+  }
 }

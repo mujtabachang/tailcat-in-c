@@ -71,6 +71,12 @@ NativeSocket new_socket(int family) noexcept {
     (void)::setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char*>(&size),
                        sizeof(size));
   }
+  if (family == AF_INET6) {
+    // "Every address" includes IPv4. Windows leaves it out unless asked.
+    const int v6only = 0;
+    (void)::setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only),
+                       sizeof(v6only));
+  }
   return socket;
 }
 
