@@ -22,6 +22,7 @@
 #include "tailcat/sftp_server.hpp"
 #include "tailcat/ssh_authorized_keys.hpp"
 #include "tailcat/ssh_command.hpp"
+#include "tailcat/udp_forward.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -65,7 +66,7 @@ std::uint16_t parse_port(std::string_view text) {
   std::size_t consumed = 0;
   const auto value = std::stoul(std::string(text), &consumed, 10);
   if (consumed != text.size() || value == 0 || value > 65535U) {
-    throw std::invalid_argument("invalid TCP port: " + std::string(text));
+    throw std::invalid_argument("invalid port: " + std::string(text));
   }
   return static_cast<std::uint16_t>(value);
 }
@@ -349,6 +350,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   bool no_auth_ssh_service = false;
   std::optional<FileService> files;
   std::vector<std::uint16_t> ports;
+  std::vector<std::uint16_t> udp_ports;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto& arg = args[i];
     if (arg == "--psk=false") {
@@ -384,13 +386,16 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     } else if (!arg.empty() && arg[0] == '-') {
       throw std::invalid_argument("unsupported serve option: " + arg);
     } else {
-      ports.push_back(parse_port(arg));
+      std::string_view port = arg;
+      auto& list = take_udp_suffix(port) ? udp_ports : ports;
+      list.push_back(parse_port(port));
     }
   }
 
-  if (!ssh_service && !no_auth_ssh_service && !files && ports.empty()) {
+  if (!ssh_service && !no_auth_ssh_service && !files && ports.empty() &&
+      udp_ports.empty()) {
     throw std::invalid_argument(
-        "serve requires ssh, no-auth-ssh, files, or one or more TCP ports");
+        "serve requires ssh, no-auth-ssh, files, or one or more ports");
   }
   if (ssh_service && no_auth_ssh_service) {
     throw std::invalid_argument(
@@ -428,6 +433,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   TailcatServerDataPlane data(relay, server.identity, server.psk, std::move(allow));
   std::unique_ptr<EmbeddedSshServer> embedded_ssh;
   std::unique_ptr<ServedTcpPorts> forwarding;
+  std::unique_ptr<ServedUdpPorts> udp_forwarding;
   if (embedded_ssh_service) {
     EmbeddedSshOptions options;
     // Alone, the file service relies on the Tailcat address and --allow, like
@@ -444,6 +450,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
         std::make_unique<EmbeddedSshServer>(data, std::move(options));
   }
   if (!ports.empty()) forwarding = std::make_unique<ServedTcpPorts>(data, ports);
+  if (!udp_ports.empty()) udp_forwarding = std::make_unique<ServedUdpPorts>(udp_ports);
 
   if (files) {
     std::cerr << "# Serving files from " << files->directory << " ("
@@ -467,6 +474,9 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
                   << '\n';
       }
     }
+    for (const auto port : udp_ports) {
+      std::cerr << "# serving UDP " << port << " -> 127.0.0.1:" << port << '\n';
+    }
   }
 
   if (no_auth_ssh_service && !allow_keys) {
@@ -478,6 +488,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     (void)data.pump_for(10ms);
     if (embedded_ssh) embedded_ssh->poll();
     if (forwarding) forwarding->poll();
+    if (udp_forwarding) udp_forwarding->poll();
   }
 }
 
@@ -557,13 +568,13 @@ std::string usage() {
       << "Usage:\n"
       << "  tailcat [options]                         Listen for a pipe connection\n"
       << "  tailcat <tc-address|dns-name> [port]      Connect to a peer\n"
-      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|PORT)...\n"
-      << "                                             Serve SSH, files, and/or proxied TCP\n"
+      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|PORT[/udp])...\n"
+      << "                                             Serve SSH, files, and/or local ports\n"
       << "  tailcat ssh [-p PORT] [user@]<tc-address> [command ...]\n"
       << "                                             Run system OpenSSH through Tailcat\n"
       << "  tailcat cp [scp options] SOURCE DEST      Copy with system scp through Tailcat\n"
-      << "  tailcat forward [--bind=ADDR] DEST [LOCAL:]REMOTE...\n"
-      << "                                             Forward local TCP through Tailcat\n"
+      << "  tailcat forward [--bind=ADDR] DEST [LOCAL:]REMOTE[/udp]...\n"
+      << "                                             Forward local ports through Tailcat\n"
       << "  tailcat browse DEST [PORT]                Open a forwarded HTTP service\n"
       << "  tailcat resolve <tc-address>              Embed the current DERP region\n"
       << "  tailcat genkey --key=NAME|PATH [options] Generate persistent identity\n"

@@ -20,10 +20,10 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
 | Upstream Go interoperability | ✅ | Live Go client→C++ server and C++ client→Go server tests against a pinned upstream revision |
 | Pipe/listen/connect | ✅ | Binary-safe stdin/stdout transport |
-| TCP `serve`, `forward`, `browse` | ✅ | Host service exposure and local TCP forwarding |
+| `serve`, `forward`, `browse` | ✅ | Host service exposure and local forwarding, for TCP and UDP ports |
 | `ping`, `parse`, `resolve` | ✅ | Native implementations |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
-| Userspace UDP | 🟡 | lwIP UDP sockets and packet tests exist; full application UDP forwarding is not complete |
+| Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
 | SOCKS5 | 🟡 | TCP CONNECT through a fixed Tailcat peer works; UDP ASSOCIATE and full upstream destination behavior remain |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
 | Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, SFTP, Unix PTY/window resize; Windows ConPTY remains |
@@ -121,10 +121,11 @@ Send bytes from another Tailcat:
 echo hello | tailcat tc...
 ```
 
-Expose host TCP services:
+Expose host services. Ports are TCP unless they end in `/udp`:
 
 ```sh
 tailcat serve 8080 8443
+tailcat serve 53 53/udp
 ```
 
 Connect or forward locally:
@@ -133,7 +134,10 @@ Connect or forward locally:
 tailcat tc... 8080
 tailcat forward tc... 18080:8080
 tailcat forward tc... 0:8080
+tailcat forward tc... 1053:53/udp
 ```
+
+UDP ports of `serve` and `forward` are an addition of this project: upstream's own commands reach a UDP port only through its `socks` proxy. Each local program that sends gets its own flow, which ends after two minutes without traffic. As with any UDP, datagrams can be lost, for example while the relay connection is down. Keep them at or below 1232 bytes when the other side is upstream Tailcat, which drops larger ones.
 
 Open a remote HTTP service:
 

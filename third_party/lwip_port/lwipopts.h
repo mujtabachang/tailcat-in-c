@@ -21,6 +21,10 @@
  * asserts from ip6_reass_tmr() shortly after startup.
  */
 #define IPV6_FRAG_COPYHEADER 1
+/* Fragments waiting for the rest of their datagram, for all datagrams together.
+ * The largest UDP datagram needs 54.
+ */
+#define IP_REASS_MAX_PBUFS 128
 
 /* Tailcat's virtual interface carries raw IP packets, never Ethernet frames.
  * Disable every Ethernet/ARP-dependent feature so the raw-IP netif does not
@@ -46,7 +50,8 @@
  * host socket and a thread; see initialize_platform() for the file limit. */
 #define MEMP_NUM_TCP_PCB 256
 #define MEMP_NUM_TCP_PCB_LISTEN 16
-#define MEMP_NUM_UDP_PCB 32
+/* A client uses one for each local program that sends through forward. */
+#define MEMP_NUM_UDP_PCB 288
 #define TCP_MSS 1280
 
 /* One stream moves at most one window per round trip, and relayed paths can
