@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -50,14 +51,20 @@ class FakeStun {
     require(::getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &size) == 0,
             "cannot read the UDP port");
     address_ = address;
+    // Look for a stop request regularly instead of waiting for a packet.
+#ifdef _WIN32
+    const DWORD wait = 50;
+#else
+    timeval wait{};
+    wait.tv_usec = 50'000;
+#endif
+    require(::setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&wait),
+                         sizeof(wait)) == 0,
+            "cannot set the receive timeout");
     thread_ = std::thread([this] { run(); });
   }
   ~FakeStun() {
     stop_ = true;
-    // Wake the receive call. Closing the socket does not do that everywhere.
-    const char byte = 0;
-    (void)::sendto(socket_, &byte, 1, 0, reinterpret_cast<const sockaddr*>(&address_),
-                   sizeof(address_));
     thread_.join();
 #ifdef _WIN32
     (void)::closesocket(socket_);
@@ -181,10 +188,16 @@ void test_nothing_answers() {
 int main() try {
   tailcat::initialize_platform();
   tailcat::initialize_crypto();
+  // Name each step, so that a hang on another system shows where it is.
+  std::cerr << "packets\n";
   test_packets();
+  std::cerr << "nearest wins\n";
   test_nearest_wins();
+  std::cerr << "https when udp is blocked\n";
   test_https_when_udp_is_blocked();
+  std::cerr << "nothing answers\n";
   test_nothing_answers();
+  std::cerr << "done\n";
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "nearest_relay_test: " << e.what() << '\n';

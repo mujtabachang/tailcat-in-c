@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -71,29 +72,38 @@ class UdpSocket {
   static constexpr Native kInvalid = -1;
 #endif
 
-  explicit UdpSocket(int family) : socket_(::socket(family, SOCK_DGRAM, IPPROTO_UDP)) {}
+  explicit UdpSocket(int family) : socket_(::socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
+    if (socket_ == kInvalid) return;
+    // A ready socket may still have nothing to read, so reads must not wait.
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    const bool ok = ::ioctlsocket(socket_, FIONBIO, &nonblocking) == 0;
+#else
+    const int flags = ::fcntl(socket_, F_GETFL, 0);
+    const bool ok = flags >= 0 && ::fcntl(socket_, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+    if (!ok) close();
+  }
   UdpSocket(const UdpSocket&) = delete;
   UdpSocket& operator=(const UdpSocket&) = delete;
-  ~UdpSocket() {
-    if (socket_ == kInvalid) return;
-#ifdef _WIN32
-    (void)::closesocket(socket_);
-#else
-    (void)::close(socket_);
-#endif
-  }
+  ~UdpSocket() { close(); }
 
   bool valid() const noexcept { return socket_ != kInvalid; }
   Native native() const noexcept { return socket_; }
 
+  // Whether anything was sent. Windows cannot poll or read a socket before that.
+  bool used() const noexcept { return used_; }
+
   bool send(std::span<const std::uint8_t> data, const sockaddr_storage& to, socklen_t size) {
-    return ::sendto(socket_, reinterpret_cast<const char*>(data.data()),
+    const bool sent = ::sendto(socket_, reinterpret_cast<const char*>(data.data()),
 #ifdef _WIN32
                     static_cast<int>(data.size()),
 #else
                     data.size(),
 #endif
                     0, reinterpret_cast<const sockaddr*>(&to), size) >= 0;
+    used_ = used_ || sent;
+    return sent;
   }
 
   std::size_t receive(std::span<std::uint8_t> out) {
@@ -108,7 +118,18 @@ class UdpSocket {
   }
 
  private:
+  void close() noexcept {
+    if (socket_ == kInvalid) return;
+#ifdef _WIN32
+    (void)::closesocket(socket_);
+#else
+    (void)::close(socket_);
+#endif
+    socket_ = kInvalid;
+  }
+
   Native socket_;
+  bool used_ = false;
 };
 
 struct UdpTarget {
@@ -202,7 +223,7 @@ Delays measure_over_udp(const DerpMap& map, milliseconds timeout) {
     unsigned count = 0;
     UdpSocket* sockets[2]{};
     for (auto* socket : {&v4, &v6}) {
-      if (!socket->valid()) continue;
+      if (!socket->used()) continue;
       ready[count].fd = socket->native();
       ready[count].events = POLLIN;
       sockets[count++] = socket;

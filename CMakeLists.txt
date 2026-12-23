@@ -284,6 +284,7 @@ if(TAILCAT_BUILD_TESTS)
     add_executable(tailcat_nearest_relay_tests tests/nearest_relay_test.cpp)
     target_link_libraries(tailcat_nearest_relay_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_nearest_relay COMMAND tailcat_nearest_relay_tests)
+    set_tests_properties(tailcat_nearest_relay PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_rendezvous_tests tests/rendezvous_test.cpp)
     target_link_libraries(tailcat_rendezvous_tests PRIVATE tailcat_core)
