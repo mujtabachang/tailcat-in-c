@@ -9,6 +9,7 @@
 #include "tailcat/derp_map.hpp"
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/direct_transport.hpp"
+#include "tailcat/exit_node.hpp"
 #include "tailcat/host_relay.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
@@ -24,6 +25,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -167,6 +169,7 @@ class SocksProxy {
 
   struct HandshakeResult {
     std::shared_ptr<HostTcpStream> host;
+    std::optional<Ip6Address> address;  // Nothing means the server itself.
     std::uint16_t port = 0U;
   };
 
@@ -226,8 +229,10 @@ class SocksProxy {
           const auto name = read_exact(host, length);
           target_host.assign(name.begin(), name.end());
         } else if (header[3] == 0x04U) {
-          (void)read_exact(host, 16U);
-          target_host = "<ipv6>";
+          const auto address = read_exact(host, 16U);
+          Ip6Address ip{};
+          std::copy(address.begin(), address.end(), ip.begin());
+          target_host = exit_node_address_text(ip);
         } else {
           socks_reply(host, 0x08U);
           host->close();
@@ -258,10 +263,16 @@ class SocksProxy {
           return;
         }
 
+        std::optional<Ip6Address> address;
         if (!is_socks_server_name(target_host, server_address)) {
-          socks_reply(host, 0x04U);
-          host->close();
-          return;
+          if (!is_other_tailcat_address(target_host)) {
+            address = resolve_exit_node_address(target_host);
+          }
+          if (!address) {
+            socks_reply(host, 0x04U);
+            host->close();
+            return;
+          }
         }
 
         std::lock_guard<std::mutex> lock(queue->mutex);
@@ -269,7 +280,7 @@ class SocksProxy {
           host->close();
           return;
         }
-        queue->ready.push_back(HandshakeResult{host, port});
+        queue->ready.push_back(HandshakeResult{host, address, port});
       } catch (...) {
         host->close();
       }
@@ -305,7 +316,7 @@ class SocksProxy {
       auto item = std::move(ready.front());
       ready.pop_front();
       try {
-        auto tunnel = data_.dial(item.port);
+        auto tunnel = data_.dial(item.address.value_or(data_.server_address()), item.port);
         connections_.push_back(Connection{item.host, std::move(tunnel), nullptr});
       } catch (...) {
         try {
@@ -422,7 +433,8 @@ int run_socks_command(const std::vector<std::string>& args, bool verbose,
   std::cerr << "# SOCKS5 listening on "
             << (proxy.host().empty() ? std::string("0.0.0.0") : proxy.host())
             << ':' << proxy.port() << '\n';
-  std::cerr << "# use the hostname server.tailcat for services on this Tailcat server\n";
+  std::cerr << "# use the hostname server.tailcat for services on this Tailcat server; other "
+               "hosts need it to be an exit node\n";
   if (verbose) {
     std::cerr << "# SOCKS tunnel through DERP region " << region.region_id;
     if (!region.region_code.empty()) std::cerr << " (" << region.region_code << ')';

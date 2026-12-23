@@ -76,6 +76,7 @@ struct Client {
   tailcat::NodeKeyPair server_identity;
   tailcat::NodeKeyPair identity = tailcat::generate_node_key();
   tailcat::WireGuardPeerEngine wireguard{identity, server_identity.public_key};
+  tailcat::Ip6Address address = tailcat::tailcat_ip_for_node(identity.public_key);
 
   // Deliver a packet and return the inner IP packets that come back.
   std::vector<Bytes> deliver(const Bytes& packet) {
@@ -110,7 +111,7 @@ struct Client {
     p[5] = 20U;
     p[6] = 6U;
     p[7] = 64U;
-    const auto from = tailcat::tailcat_ip_for_node(identity.public_key);
+    const auto from = address;
     const auto to = tailcat::tailcat_ip_for_node(server_identity.public_key);
     std::copy(from.begin(), from.end(), p.begin() + 8);
     std::copy(to.begin(), to.end(), p.begin() + 24);
@@ -182,6 +183,20 @@ int main() try {
   (void)server.pump_for(0ms);
   require(server.peer_count() == 1U && busy.known(),
           "only the client with an open connection should remain");
+
+  std::cerr << "stage: a client cannot speak for another\n";
+  auto liar = make_client();
+  liar.meow();
+  liar.handshake();
+  liar.address = busy.address;
+  (void)liar.tcp(5000U, kRst, 2U, *next);
+  require(!accepted->failed(), "a client ended the connection of another");
+  derp.sent.clear();
+  (void)liar.tcp(5100U, kSyn, 1U, 0U);
+  require(derp.sent.empty(), "the server answered a client that used the address of another");
+  tailcat::advance_wireguard_clock_for_testing(kElevenMinutes);
+  (void)server.pump_for(0ms);
+  require(!liar.known(), "the client is still there");
 
   std::cerr << "stage: a forgotten client returns\n";
   (void)quiet.deliver(Bytes(148U, 0U));

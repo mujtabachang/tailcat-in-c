@@ -3,12 +3,14 @@
 
 #include "tailcat/ssh_command.hpp"
 
+#include "tailcat/exit_node.hpp"
 #include "tailcat/protocol.hpp"
 
 #include <sodium.h>
 
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -120,16 +123,6 @@ std::string windows_arg_quote(std::string_view value) {
 }
 #endif
 
-std::uint16_t parse_ssh_port(std::string_view text) {
-  if (text.empty()) throw std::invalid_argument("SSH port is empty");
-  std::size_t consumed = 0U;
-  const auto value = std::stoul(std::string(text), &consumed, 10);
-  if (consumed != text.size() || value == 0U || value > 65535U) {
-    throw std::invalid_argument("invalid SSH port: " + std::string(text));
-  }
-  return static_cast<std::uint16_t>(value);
-}
-
 struct ParsedSshArgs {
   std::string port = "22";
   std::string destination;
@@ -171,7 +164,7 @@ ParsedSshArgs parse_ssh_args(const std::vector<std::string>& args) {
   if (out.destination.empty()) {
     throw std::invalid_argument("ssh requires [user@]<tc-address>");
   }
-  (void)parse_ssh_port(out.port);
+  out.port = parse_ssh_port(out.port);
   out.ssh_tail.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
   return out;
 }
@@ -267,6 +260,18 @@ std::vector<std::string> ssh_transport_options(const std::string& proxy) {
 
 }  // namespace
 
+std::string parse_ssh_port(std::string_view text) {
+  std::uint16_t port = 0U;
+  const auto* end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, port);
+  if (result.ec == std::errc{} && result.ptr == end && port != 0U) return std::to_string(port);
+  if (const auto address = parse_exit_node_address(std::string(text))) {
+    return exit_node_target_text({*address, 22U});
+  }
+  if (const auto target = parse_exit_node_target(text)) return exit_node_target_text(*target);
+  throw std::invalid_argument("invalid SSH port or IP:PORT: " + std::string(text));
+}
+
 std::string ssh_destination_host(std::string_view address) {
   std::array<unsigned char, crypto_hash_sha256_BYTES> digest{};
   if (crypto_hash_sha256(digest.data(),
@@ -352,13 +357,11 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
     const auto& arg = args[i];
     if (arg == "-P") {
       if (++i >= args.size()) throw std::invalid_argument("-P requires a port");
-      port = args[i];
-      (void)parse_ssh_port(port);
+      port = parse_ssh_port(args[i]);
       continue;
     }
     if (arg.rfind("-P", 0) == 0 && arg.size() > 2U) {
-      port = arg.substr(2U);
-      (void)parse_ssh_port(port);
+      port = parse_ssh_port(arg.substr(2U));
       continue;
     }
 

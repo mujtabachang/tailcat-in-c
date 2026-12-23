@@ -10,6 +10,7 @@
 #include "tailcat/derp_map.hpp"
 #include "tailcat/derp_reconnect.hpp"
 #include "tailcat/direct_transport.hpp"
+#include "tailcat/exit_node.hpp"
 #include "tailcat/local_forward.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/protocol.hpp"
@@ -46,12 +47,27 @@ TcpForwardMapping parse_mapping(std::string_view text) {
     const auto port = parse_forward_port(text);
     return TcpForwardMapping{port, port};
   }
-  if (colon == 0U || colon + 1U >= text.size() ||
-      text.find(':', colon + 1U) != std::string_view::npos) {
+  if (colon == 0U || colon + 1U >= text.size()) {
     throw std::invalid_argument("invalid forward mapping: " + std::string(text));
   }
-  return TcpForwardMapping{parse_forward_port(text.substr(0U, colon), true),
-                           parse_forward_port(text.substr(colon + 1U))};
+  const auto local_port = parse_forward_port(text.substr(0U, colon), true);
+  const auto remote = text.substr(colon + 1U);
+  if (remote.find(':') == std::string_view::npos) {
+    return TcpForwardMapping{local_port, parse_forward_port(remote)};
+  }
+  const auto target = parse_exit_node_target(remote);
+  if (!target) {
+    throw std::invalid_argument("remote target " + std::string(remote) +
+                                " is not a port or IP:PORT");
+  }
+  return TcpForwardMapping{local_port, target->port, target->address};
+}
+
+template <typename Mapping>
+std::string remote_text(const Mapping& mapping) {
+  if (!mapping.remote_address) return "tailcat:" + std::to_string(mapping.remote_port);
+  return exit_node_target_text({*mapping.remote_address, mapping.remote_port}) +
+         " through the exit node";
 }
 
 DerpRegion resolve_forward_region(const ConnInfo& info) {
@@ -100,7 +116,7 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
     forwarder.emplace(data, std::move(mappings), bind_address);
     for (const auto& mapping : forwarder->mappings()) {
       std::cerr << "# forwarding " << bind_address << ':' << mapping.local_port
-                << " -> tailcat:" << mapping.remote_port << '\n';
+                << " -> " << remote_text(mapping) << '\n';
     }
   }
   std::optional<LocalUdpForwarder> udp_forwarder;
@@ -108,7 +124,7 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
     udp_forwarder.emplace(data.server_address(), std::move(udp_mappings), bind_address);
     for (const auto& mapping : udp_forwarder->mappings()) {
       std::cerr << "# forwarding " << bind_address << ':' << mapping.local_port
-                << "/udp -> tailcat:" << mapping.remote_port << "/udp\n";
+                << "/udp -> " << remote_text(mapping) << '\n';
     }
   }
 
@@ -156,7 +172,8 @@ int run_forward_command(const std::vector<std::string>& args, bool verbose) {
       const bool udp = take_udp_suffix(text);
       const auto mapping = parse_mapping(text);
       if (udp) {
-        udp_mappings.push_back({mapping.local_port, mapping.remote_port});
+        udp_mappings.push_back(
+            {mapping.local_port, mapping.remote_port, mapping.remote_address});
       } else {
         mappings.push_back(mapping);
       }
@@ -168,7 +185,7 @@ int run_forward_command(const std::vector<std::string>& args, bool verbose) {
   }
   if (mappings.empty() && udp_mappings.empty()) {
     throw std::invalid_argument(
-        "forward requires one or more [local:]remote[/udp] port mappings");
+        "forward requires one or more [local:]remote[/udp] or local:ip:remote[/udp] mappings");
   }
   return run_forward_loop(std::move(address), std::move(bind_address),
                           std::move(mappings), std::move(udp_mappings), verbose, false);

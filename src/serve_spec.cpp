@@ -103,11 +103,11 @@ void add_item(ServeSpec& spec, std::string_view item) {
     spec.tcp_ports.reset(0U);
     return;
   }
-  if (item == "ssh" || item == "no-auth-ssh" || item == "files") {
+  if (item == "ssh" || item == "no-auth-ssh" || item == "files" || item == "exit-node") {
     spec.services.emplace(item);
     return;
   }
-  if (item == "exit-node" || item == "exec" || item == "perf") {
+  if (item == "exec" || item == "perf") {
     throw std::invalid_argument("the " + quoted(item) +
                                 " service of upstream Tailcat is not supported yet");
   }
@@ -144,7 +144,7 @@ void add_item(ServeSpec& spec, std::string_view item) {
       throw std::invalid_argument(
           quoted(item) +
           " is not a port, port range, port mapping, Unix socket path (starting with \"/\" or "
-          "\"unix:\"), or service name (all, ssh, no-auth-ssh, files)");
+          "\"unix:\"), or service name (all, ssh, no-auth-ssh, files, exit-node)");
     }
     const auto [first, last] = std::minmax({parse_port(low, item), parse_port(high, item)});
     for (std::uint32_t port = first; port <= last; ++port) {
@@ -178,6 +178,11 @@ void add_serve_argument(ServeSpec& spec, std::string_view argument) {
     if (comma == std::string_view::npos) break;
     argument.remove_prefix(comma + 1U);
   }
+  if (spec.other_ports && spec.exit_node()) {
+    throw std::invalid_argument(
+        "a Unix socket for all other ports cannot be combined with the exit-node service, which "
+        "also accepts all ports");
+  }
   if (spec.other_ports && spec.tcp_ports.count() == 65535U) {
     throw std::invalid_argument(
         "a Unix socket for all other ports cannot be combined with \"all\", which serves every "
@@ -206,6 +211,9 @@ std::vector<std::string> describe_served_tcp(const ServeSpec& spec) {
   }
   if (!same_port.empty()) out.insert(out.begin(), same_port + " -> localhost");
   if (spec.other_ports) out.push_back("all other ports -> " + host_target_text(*spec.other_ports));
+  if (spec.exit_node() && spec.tcp_ports.count() < 65535U) {
+    out.push_back("all other ports -> localhost");
+  }
   return out;
 }
 

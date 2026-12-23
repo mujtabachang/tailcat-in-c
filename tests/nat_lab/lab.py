@@ -1,6 +1,6 @@
 # Copyright (c) Tailscale Inc & contributors
 # SPDX-License-Identifier: BSD-3-Clause
-"""Direct paths between two computers on simulated networks (Linux, as root).
+"""Tailcat between two computers on simulated networks (Linux, as root).
 
 Each scenario has a server, a client, NAT routers and a relay of its own, all in
 network namespaces. Nothing reaches the real network.
@@ -17,6 +17,8 @@ network namespaces. Nothing reaches the real network.
   norelay    like nat, then the relay disappears once there is a direct path
   firewall   like lan, but the computers in FIREWALLED (s, c or sc) block a pair of
              ports for good if a packet arrives unrequested, as macOS does
+  exit       like nat, and the server is an exit node: the client uses it to reach a
+             third computer in the network of the server
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
@@ -41,6 +43,9 @@ FIREWALLED=c cpp cpp firewall
 FIREWALLED=s cpp cpp firewall
 FIREWALLED=c go cpp firewall
 FIREWALLED=s cpp go firewall
+cpp cpp exit
+cpp go exit
+go cpp exit
 """
 
 
@@ -182,6 +187,99 @@ else:
         ok &= d[0] == got % 256 and d[-1] == (got + len(d) - 1) % 256; got += len(d)
     print("complete" if ok and got == n else f"WRONG {got}/{n}", f"{n / (time.time() - t) / 1e6:.1f} MB/s, longest pause {pause:.1f}s")
 '''
+# Answers with its name and what it received, over TCP and UDP.
+NAMED = '''
+import socket, sys, threading
+host, name = sys.argv[1], sys.argv[2].encode()
+def all_of(c):
+    got = b""
+    while d := c.recv(65536): got += d
+    return got
+def tcp(l):
+    while True:
+        c = l.accept()[0]; c.sendall(name + b":" + all_of(c)); c.close()
+def udp(u):
+    while True: d, a = u.recvfrom(65536); u.sendto(name + b":" + d, a)
+for h in host.split(","):
+    family = socket.AF_INET6 if ":" in h else socket.AF_INET
+    u = socket.socket(family, socket.SOCK_DGRAM); u.bind((h, 9000))
+    threading.Thread(target=tcp, args=(socket.create_server((h, 9000), family=family),)).start()
+    threading.Thread(target=udp, args=(u,)).start()
+'''
+EXIT_USER = '''
+import ipaddress, os, socket, struct, subprocess, sys, time
+program, address, server, client = sys.argv[1:]
+def finish(c, data=b"hi"):
+    import threading
+    def send(): c.sendall(data); c.shutdown(socket.SHUT_WR)
+    threading.Thread(target=send).start()
+    got = b""
+    while d := c.recv(65536): got += d
+    return got
+def connect(port):
+    for _ in range(150):
+        try: c = socket.create_connection(("127.0.0.1", port), 5); c.settimeout(20); return c
+        except OSError: time.sleep(.1)
+    raise SystemExit(f"nothing listens on {port}")
+def head(host):
+    try: a = ipaddress.ip_address(host); return bytes([1 if a.version == 4 else 4]) + a.packed
+    except ValueError: return bytes([3, len(host)]) + host.encode()
+def request(command, host, port):
+    c = connect(1080); c.sendall(bytes([5, 1, 0])); assert c.recv(2) == bytes([5, 0])
+    c.sendall(bytes([5, command, 0]) + head(host) + struct.pack(">H", port)); r = c.recv(300)
+    return c, r
+def socks(host, port=9000):
+    c, r = request(1, host, port)
+    return finish(c) if r[1] == 0 else b"refused"
+def socks_udp(host, data=b"hi"):
+    c, r = request(3, "0.0.0.0", 0); assert r[1] == 0, r
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(2)
+    h = bytes(3) + head(host) + struct.pack(">H", 9000)
+    for _ in range(3):
+        u.sendto(h + data, ("127.0.0.1", struct.unpack(">H", r[-2:])[0]))
+        try: d = u.recv(65536)
+        except TimeoutError: continue
+        # The Go program answers with the address, also if it was asked for a name.
+        return d[len(h):] if d.startswith(h) else d[10:]
+    return b"no answer"
+def udp(port):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(2)
+    for _ in range(3):
+        u.sendto(b"hi", ("127.0.0.1", port))
+        try: return u.recv(65536)
+        except TimeoutError: pass
+    return b"no answer"
+big = os.urandom(4_000_000)
+checks = {
+    "forward to IPv4": (b"lan:hi", lambda: finish(connect(9001))),
+    "forward to IPv6": (b"lan:hi", lambda: finish(connect(9002))),
+    "forward to localhost": (b"self:hi", lambda: finish(connect(9003))),
+    "4 MB each way": (b"lan:" + big, lambda: finish(connect(9001), big)),
+    "pipe": (b"lan:hi", lambda: subprocess.run([program, "--key=new", address, "10.1.0.9:9000"], input=b"hi", capture_output=True, timeout=30).stdout),
+    "SOCKS to IPv4": (b"lan:hi", lambda: socks("10.1.0.9")),
+    "SOCKS to IPv6": (b"lan:hi", lambda: socks("fd00:1::9")),
+    "SOCKS to a name": (b"self:hi", lambda: socks("localhost")),
+    "SOCKS to the server": (b"self:hi", lambda: socks("server.tailcat")),
+    "SOCKS to a closed port": (b"", lambda: socks("10.1.0.9", 9)),
+    "SOCKS UDP to IPv4": (b"lan:hi", lambda: socks_udp("10.1.0.9")),
+    "SOCKS UDP to IPv6": (b"lan:hi", lambda: socks_udp("fd00:1::9")),
+    "SOCKS UDP to a name": (b"self:hi", lambda: socks_udp("localhost")),
+    "SOCKS UDP, 1200 bytes": (b"lan:" + big[:1200], lambda: socks_udp("10.1.0.9", big[:1200])),
+}
+if client == "cpp": checks["forward UDP"] = (b"lan:hi", lambda: udp(9004))
+# The Go program loses datagrams that need more than one packet.
+if server == client == "cpp":
+    checks["SOCKS UDP, 9000 bytes"] = (b"lan:" + big[:9000], lambda: socks_udp("10.1.0.9", big[:9000]))
+bad = 0
+for name, (want, ask) in checks.items():
+    t = time.time()
+    try: got = ask()
+    except Exception as e: got = repr(e).encode()
+    if got != want: bad += 1; print(f"{name}: got {got[:80]!r}")
+    elif time.time() - t > 8: bad += 1; print(f"{name}: took {time.time() - t:.0f} s")
+print(f"{len(checks) - bad} of {len(checks)} ways work")
+sys.exit(bad > 0)
+'''
 FIREWALL = '''
 table inet fw {
   set asked { type inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout 5m; }
@@ -218,7 +316,7 @@ try:
     else:
         nat(f'n{U}', '203.0.113.11', '10.1.0.1', hard=scenario == 'hardboth')
         nat(f'm{U}', '203.0.113.12', '10.2.0.1', hard=scenario in ('hard', 'hardboth'))
-        plug(S, f'n{U}', '10.1.0.2/24', '10.1.0.1')
+        server_link = plug(S, f'n{U}', '10.1.0.2/24', '10.1.0.1')
         plug(C, f'm{U}', '10.2.0.2/24', '10.2.0.1')
     if scenario == 'firewall':
         for name in FIREWALLED:
@@ -227,10 +325,32 @@ try:
         {'Name': '900a', 'RegionID': 900, 'HostName': RELAY, 'IPv4': RELAY, 'IPv6': 'none', 'DERPPort': 3340,
          'STUNPort': 3478, 'InsecureForTests': True}]}}}, open(f'{W}/map.json', 'w'))
     relay = start(R, 'relay', os.environ['LAB_RELAY'], RELAY, f'{W}/map.json')
-    start(S, 'service', 'python3', '-c', SERVICE)
+    if scenario == 'exit':
+        L = f'l{U}'
+        space(L)
+        lan = {L: plug(L, f'n{U}', '10.1.0.9/24', '10.1.0.1'), S: server_link}
+        for name, last in ((S, 2), (L, 9)):
+            sh('ip', '-n', name, 'addr', 'add', f'fd00:1::{last}/64', 'dev', lan[name], 'nodad')
+        start(L, 'lan', 'python3', '-c', NAMED, '10.1.0.9,fd00:1::9', 'lan')
+        start(S, 'self', 'python3', '-c', NAMED, '127.0.0.1', 'self')
+    else:
+        start(S, 'service', 'python3', '-c', SERVICE)
     time.sleep(.5)
-    start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', '9000')
+    start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
     address = find('server', r'(tc[\w-]{40,})')
+    if scenario == 'exit':
+        start(C, 'client', BIN[cli], '--key=new', '--verbose', 'forward', address, '9001:10.1.0.9:9000',
+              '9002:[fd00:1::9]:9000', '9003:127.0.0.1:9000', *(['9004:10.1.0.9:9000/udp'] if cli == 'cpp' else []))
+        start(C, 'socks', BIN[cli], '--key=new', '--verbose', 'socks', '--listen=1080', address)
+        r = subprocess.run(['ip', 'netns', 'exec', C, 'env', f'TAILCAT_DERPMAP_URL=http://{RELAY}:3340/derpmap.json',
+                            'TS_DEBUG_USE_DERP_HTTP=true', f'HOME={W}/{C}', 'python3', '-c', EXIT_USER, BIN[cli], address, srv, cli],
+                           capture_output=True, text=True)
+        ok = r.returncode == 0 and all(p.poll() is None for p in procs)
+        print(f'{"ok  " if ok else "FAIL"} {tag}: ' + '\n     '.join(r.stdout.splitlines()[::-1]) + r.stderr[-300:], flush=True)
+        if not ok or os.environ.get('LOGS'):
+            for log in ('server', 'client', 'socks'):
+                print(f'  -- {log}', *[re.sub(r'tc[\w-]{40,}', 'ADDR', x)[:180] for x in read(log).splitlines()[-14:]], sep='\n     ')
+        sys.exit(not ok)
     start(C, 'client', BIN[cli], '--key=new', '--verbose', 'forward', address, '9001:9000')
 
     def user(*args):

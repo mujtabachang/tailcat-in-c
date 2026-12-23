@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ namespace tailcat {
 struct TcpForwardMapping {
   std::uint16_t local_port = 0;
   std::uint16_t remote_port = 0;
+  // Another address that the server reaches as an exit node.
+  std::optional<Ip6Address> remote_address = std::nullopt;
 };
 
 // Listens on ordinary host TCP sockets and sends each accepted stream through

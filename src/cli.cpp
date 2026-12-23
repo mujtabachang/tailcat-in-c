@@ -13,6 +13,7 @@
 #include "tailcat/direct_transport.hpp"
 #include "tailcat/nearest_relay.hpp"
 #include "tailcat/embedded_ssh.hpp"
+#include "tailcat/exit_node.hpp"
 #include "tailcat/extra_commands.hpp"
 #include "tailcat/forward_command.hpp"
 #include "tailcat/platform.hpp"
@@ -95,11 +96,19 @@ int run_client(std::string_view address_argument,
                const std::string& key_name) {
   if (args.size() > 1U) {
     throw std::invalid_argument(
-        "connect accepts at most one TCP port argument");
+        "connect accepts at most one TCP port or IP:PORT argument");
   }
   prepare_binary_stdio();
-  const auto port =
-      args.empty() ? static_cast<std::uint16_t>(1U) : parse_port(args[0]);
+  std::uint16_t port = 1U;
+  std::optional<ExitNodeTarget> through_exit_node;
+  if (!args.empty()) {
+    if (args[0].find(':') == std::string::npos) {
+      port = parse_port(args[0]);
+    } else {
+      through_exit_node = parse_exit_node_target(args[0]);
+      if (!through_exit_node) throw std::invalid_argument("invalid IP:PORT: " + args[0]);
+    }
+  }
   const auto resolved = resolve_tailcat_address_argument(address_argument);
   auto info = parse_tailcat_addr(resolved.address);
   const auto region = resolve_region(info);
@@ -119,7 +128,8 @@ int run_client(std::string_view address_argument,
   DirectTransport paths(derp, identity, direct_options(node, verbose));
   TailcatClientDataPlane data(paths, identity, std::move(info));
   data.connect(15s);
-  auto stream = data.dial(port);
+  auto stream = through_exit_node ? data.dial(through_exit_node->address, through_exit_node->port)
+                                  : data.dial(port);
 
   const auto connect_deadline = std::chrono::steady_clock::now() + 15s;
   while (!stream->connected()) {
@@ -391,7 +401,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   if (!ssh_service && !no_auth_ssh_service && !files && !spec.serves_tcp() &&
       spec.udp_targets.empty()) {
     throw std::invalid_argument(
-        "serve requires ssh, no-auth-ssh, files, or one or more ports");
+        "serve requires ssh, no-auth-ssh, files, exit-node, or one or more ports");
   }
   for (const auto& [port, target] : spec.tcp_targets) {
     if (!target.socket_path.empty()) check_socket_target(target);
@@ -437,6 +447,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   std::unique_ptr<EmbeddedSshServer> embedded_ssh;
   std::unique_ptr<ServedTcpPorts> forwarding;
   std::unique_ptr<ServedUdpPorts> udp_forwarding;
+  std::unique_ptr<ExitNodeUdp> exit_node_udp;
   if (embedded_ssh_service) {
     EmbeddedSshOptions options;
     // Alone, the file service relies on the Tailcat address and --allow, like
@@ -453,10 +464,18 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
         std::make_unique<EmbeddedSshServer>(data, std::move(options));
   }
   if (spec.serves_tcp()) {
+    const auto own = data.local_address();
     forwarding = std::make_unique<ServedTcpPorts>(
-        data.listen_where([&spec](std::uint16_t port) { return spec.serves_tcp(port); }),
-        [&spec](std::uint16_t port) { return spec.tcp_target(port); }, verbose);
+        data.listen_where([&spec, own](const Ip6Address& address, std::uint16_t port) {
+          return address == own ? spec.serves_tcp(port) : spec.exit_node();
+        }),
+        [&spec, own](const Ip6Address& address, std::uint16_t port) {
+          return address == own ? spec.tcp_target(port)
+                                : HostTarget{exit_node_address_text(address), port, {}};
+        },
+        verbose);
   }
+  if (spec.exit_node()) exit_node_udp = std::make_unique<ExitNodeUdp>();
   if (!spec.udp_targets.empty()) {
     udp_forwarding = std::make_unique<ServedUdpPorts>(spec.udp_targets);
   }
@@ -464,6 +483,10 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
   if (files) {
     std::cerr << "# Serving files from " << files->directory << " ("
               << file_serve_mode_name(files->mode) << ")\n";
+  }
+  if (spec.exit_node()) {
+    std::cerr << "# Exit node: clients can reach every address that this computer can, and all of "
+                 "its own TCP ports\n";
   }
   log_server_address(server, verbose);
   if (verbose) {
@@ -495,6 +518,7 @@ int run_serve(const std::vector<std::string>& args, bool verbose,
     if (embedded_ssh) embedded_ssh->poll();
     if (forwarding) forwarding->poll();
     if (udp_forwarding) udp_forwarding->poll();
+    if (exit_node_udp) exit_node_udp->poll();
   }
 }
 
@@ -573,14 +597,18 @@ std::string usage() {
   out << "tailcat " << kVersion << " (native C++20)\n\n"
       << "Usage:\n"
       << "  tailcat [options]                         Listen for a pipe connection\n"
-      << "  tailcat <tc-address|dns-name> [port]      Connect to a peer\n"
-      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|all|PORTS|PORT:TARGET|SOCKET)...\n"
-      << "                                             Serve SSH, files, and/or local ports\n"
-      << "  tailcat ssh [-p PORT] [user@]<tc-address> [command ...]\n"
+      << "  tailcat <tc-address|dns-name> [PORT|IP:PORT]\n"
+      << "                                             Connect to a peer, or to IP through an\n"
+      << "                                             exit node\n"
+      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|exit-node|all|PORTS|\n"
+      << "                PORT:TARGET|SOCKET)...       Serve SSH, files, local ports, and/or the\n"
+      << "                                             whole network of this computer\n"
+      << "  tailcat ssh [-p PORT|IP|IP:PORT] [user@]<tc-address> [command ...]\n"
       << "                                             Run system OpenSSH through Tailcat\n"
       << "  tailcat cp [scp options] SOURCE DEST      Copy with system scp through Tailcat\n"
       << "  tailcat forward [--bind=ADDR] DEST [LOCAL:]REMOTE[/udp]...\n"
-      << "                                             Forward local ports through Tailcat\n"
+      << "                                             Forward local ports through Tailcat;\n"
+      << "                                             REMOTE is PORT, or IP:PORT with LOCAL\n"
       << "  tailcat browse DEST [PORT]                Open a forwarded HTTP service\n"
       << "  tailcat resolve <tc-address>              Embed the current DERP region\n"
       << "  tailcat genkey --key=NAME|PATH [options] Generate persistent identity\n"

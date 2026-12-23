@@ -178,6 +178,7 @@ add_library(tailcat_core STATIC
   src/bounded_io.cpp
   src/cli.cpp
   src/embedded_ssh.cpp
+  src/exit_node.cpp
   src/extra_commands.cpp
   src/forward_command.cpp
   src/socks_command.cpp
@@ -336,6 +337,11 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_serve_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_serve COMMAND tailcat_serve_tests)
     set_tests_properties(tailcat_serve PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_exit_node_tests tests/exit_node_test.cpp)
+    target_link_libraries(tailcat_exit_node_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_exit_node COMMAND tailcat_exit_node_tests)
+    set_tests_properties(tailcat_exit_node PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_udp_forward_tests tests/udp_forward_test.cpp)
     target_link_libraries(tailcat_udp_forward_tests PRIVATE tailcat_core)

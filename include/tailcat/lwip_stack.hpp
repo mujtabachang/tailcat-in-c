@@ -27,7 +27,9 @@ class LwipTcpStream {
   bool failed() const noexcept;
   const std::string& error() const noexcept;
   std::size_t buffered() const noexcept;
-  // The port of this side.
+  // The address and port of this side. The address is another than the stack's
+  // own only if the stack accepts all destinations.
+  const Ip6Address& local_address() const noexcept;
   std::uint16_t local_port() const noexcept;
 
   // Queue up to the currently available TCP send-buffer capacity. Returns the
@@ -72,10 +74,17 @@ class LwipStack {
   LwipStack& operator=(const LwipStack&) = delete;
 
   const Ip6Address& local_address() const noexcept;
+  // Also takes the TCP and UDP packets for addresses that are not the stack's own,
+  // as an exit node must. The sender of one that nothing listens for is told so,
+  // where it would otherwise wait for an answer.
+  void accept_all_destinations() noexcept;
+
+  // Listens on the stack's own address.
   std::shared_ptr<LwipTcpListener> listen(std::uint16_t port);
-  // Listens on every port that `accepts` returns true for, unless the port has a
-  // listener of its own. A stack can have one listener of this kind.
-  std::shared_ptr<LwipTcpListener> listen_where(std::function<bool(std::uint16_t)> accepts);
+  using AcceptsPort = std::function<bool(const Ip6Address& address, std::uint16_t port)>;
+  // Listens on every address and port that `accepts` returns true for, unless the
+  // port has a listener of its own. A stack can have one listener of this kind.
+  std::shared_ptr<LwipTcpListener> listen_where(AcceptsPort accepts);
   std::shared_ptr<LwipTcpStream> connect(const Ip6Address& remote, std::uint16_t port);
 
   // Inject one fully formed IPv6 packet from the encrypted Tailcat tunnel.
