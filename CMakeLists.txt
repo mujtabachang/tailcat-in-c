@@ -174,9 +174,11 @@ if(NOT tailcat_libssh_POPULATED)
 endif()
 
 add_library(tailcat_core STATIC
+  src/access_log.cpp
   src/address_resolver.cpp
   src/bounded_io.cpp
   src/cli.cpp
+  src/duration.cpp
   src/embedded_ssh.cpp
   src/exit_node.cpp
   src/extra_commands.cpp
@@ -184,8 +186,10 @@ add_library(tailcat_core STATIC
   src/socks_command.cpp
   src/ssh_authorized_keys.cpp
   src/ssh_command.cpp
+  src/ping_command.cpp
   src/platform.cpp
   src/protocol.cpp
+  src/qr_code.cpp
   src/ip.cpp
   src/crypto.cpp
   src/saved_key.cpp
@@ -208,6 +212,7 @@ add_library(tailcat_core STATIC
   src/host_tcp.cpp
   src/host_udp.cpp
   src/port_forward.cpp
+  src/serve_command.cpp
   src/serve_spec.cpp
   src/local_forward.cpp
   src/udp_forward.cpp
@@ -342,6 +347,10 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_exit_node_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_exit_node COMMAND tailcat_exit_node_tests)
     set_tests_properties(tailcat_exit_node PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_options_tests tests/options_test.cpp)
+    target_link_libraries(tailcat_options_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_options COMMAND tailcat_options_tests)
 
     add_executable(tailcat_udp_forward_tests tests/udp_forward_test.cpp)
     target_link_libraries(tailcat_udp_forward_tests PRIVATE tailcat_core)

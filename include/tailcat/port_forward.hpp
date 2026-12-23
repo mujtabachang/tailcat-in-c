@@ -19,9 +19,12 @@ class ServedTcpPorts {
  public:
   using ChooseTarget = std::function<HostTarget(const Ip6Address& address, std::uint16_t port)>;
 
+  // Called for each connection. What it returns is kept until the connection ends.
+  using OnOpen = std::function<std::shared_ptr<void>(const LwipTcpStream&)>;
+
   // With log_failures, targets that cannot be reached are named on stderr.
   ServedTcpPorts(std::shared_ptr<LwipTcpListener> listener, ChooseTarget choose_target,
-                 bool log_failures = false);
+                 bool log_failures = false, OnOpen on_open = {});
   ~ServedTcpPorts();
   ServedTcpPorts(const ServedTcpPorts&) = delete;
   ServedTcpPorts& operator=(const ServedTcpPorts&) = delete;

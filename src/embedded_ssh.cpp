@@ -779,6 +779,7 @@ struct EmbeddedSshServer::Impl {
     SocketBridge bridge;
     std::shared_ptr<WorkerState> worker;
     std::thread thread;
+    std::shared_ptr<void> kept;  // From on_open.
     bool closing = false;
     bool finished = false;
   };
@@ -812,13 +813,14 @@ struct EmbeddedSshServer::Impl {
       if (!tunnel) return;
       try {
         SocketBridge bridge(tunnel);
+        auto kept = options.on_open ? options.on_open(*tunnel) : nullptr;
         auto worker = std::make_shared<WorkerState>();
         const NativeSocket ssh_fd = bridge.release_peer();
         std::thread thread([ssh_fd, key = host_key, session_options = options, worker] {
           run_ssh_session(ssh_fd, key, session_options, worker);
         });
         connections.push_back(
-            Connection{std::move(bridge), std::move(worker), std::move(thread)});
+            Connection{std::move(bridge), std::move(worker), std::move(thread), std::move(kept)});
       } catch (...) {
         tunnel->close();
         throw;

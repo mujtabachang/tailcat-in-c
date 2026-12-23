@@ -23,13 +23,18 @@ bool take_udp_suffix(std::string_view& port) {
 struct ServedUdpPorts::Impl {
   // The served port, then the client's address and port.
   using Key = std::tuple<std::uint16_t, Ip6Address, std::uint16_t>;
+  struct Flow {
+    std::shared_ptr<HostUdpSocket> socket;
+    std::shared_ptr<void> kept;  // From on_open.
+  };
 
   std::map<std::uint16_t, HostTarget> targets;
   std::map<std::uint16_t, std::shared_ptr<LwipUdpSocket>> tunnels;
-  UdpFlowTable<Key, std::shared_ptr<HostUdpSocket>> flows;
+  UdpFlowTable<Key, Flow> flows;
+  OnOpen on_open;
 
-  Impl(std::map<std::uint16_t, HostTarget> served, UdpFlowLimits limits)
-      : targets(std::move(served)), flows(limits) {
+  Impl(std::map<std::uint16_t, HostTarget> served, UdpFlowLimits limits, OnOpen opened)
+      : targets(std::move(served)), flows(limits), on_open(std::move(opened)) {
     for (const auto& [port, target] : targets) {
       if (port == 0U) throw std::invalid_argument("cannot serve UDP port zero");
       tunnels.emplace(port, LwipUdpSocket::bind(port));
@@ -40,13 +45,15 @@ struct ServedUdpPorts::Impl {
     for (const auto& [port, tunnel] : tunnels) {
       while (const auto datagram = tunnel->receive()) {
         try {
-          const auto& socket =
+          const auto& flow =
               flows.use({port, datagram->remote_address, datagram->remote_port},
                         [&, port = port] {
                           const auto& target = targets.at(port);
-                          return HostUdpSocket::connect(target.host, target.port);
+                          Flow made{HostUdpSocket::connect(target.host, target.port), nullptr};
+                          if (on_open) made.kept = on_open(datagram->remote_address, port);
+                          return made;
                         });
-          (void)socket->send(datagram->payload);
+          (void)flow.socket->send(datagram->payload);
         } catch (const std::exception&) {
           // Out of sockets. Drop the datagram, as a busy network would.
         }
@@ -57,18 +64,18 @@ struct ServedUdpPorts::Impl {
   void to_tunnel() {
     std::vector<HostUdpSocket*> sockets;
     sockets.reserve(flows.size());
-    flows.visit_all([&](const Key&, const auto& socket) {
-      sockets.push_back(socket.get());
+    flows.visit_all([&](const Key&, const Flow& flow) {
+      sockets.push_back(flow.socket.get());
       return false;
     });
     const auto ready = HostUdpSocket::wait_readable(sockets, std::chrono::milliseconds{0});
     std::size_t index = 0U;
-    flows.visit_all([&](const Key& key, const auto& socket) {
+    flows.visit_all([&](const Key& key, const Flow& flow) {
       if (!ready[index++]) return false;
       const auto& [port, client, client_port] = key;
       bool moved = false;
       for (int i = 0; i < kMaxUdpBurst; ++i) {
-        const auto datagram = socket->receive();
+        const auto datagram = flow.socket->receive();
         if (!datagram) break;
         moved = true;
         try {
@@ -82,8 +89,9 @@ struct ServedUdpPorts::Impl {
   }
 };
 
-ServedUdpPorts::ServedUdpPorts(std::map<std::uint16_t, HostTarget> targets, UdpFlowLimits limits)
-    : impl_(std::make_unique<Impl>(std::move(targets), limits)) {}
+ServedUdpPorts::ServedUdpPorts(std::map<std::uint16_t, HostTarget> targets, UdpFlowLimits limits,
+                               OnOpen on_open)
+    : impl_(std::make_unique<Impl>(std::move(targets), limits, std::move(on_open))) {}
 ServedUdpPorts::~ServedUdpPorts() = default;
 void ServedUdpPorts::poll() {
   impl_->to_host();

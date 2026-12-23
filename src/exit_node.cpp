@@ -107,21 +107,29 @@ std::optional<Ip6Address> resolve_exit_node_address(const std::string& host) {
 struct ExitNodeUdp::Impl {
   // The client's address and port, and what it sends to.
   using Key = std::tuple<Ip6Address, std::uint16_t, ExitNodeTarget>;
+  struct Flow {
+    std::shared_ptr<HostUdpSocket> socket;
+    std::shared_ptr<void> kept;  // From on_open.
+  };
 
   LwipUdpGateway tunnel;
-  UdpFlowTable<Key, std::shared_ptr<HostUdpSocket>> flows;
+  UdpFlowTable<Key, Flow> flows;
+  OnOpen on_open;
 
-  explicit Impl(UdpFlowLimits limits) : flows(limits) {}
+  Impl(UdpFlowLimits limits, OnOpen opened) : flows(limits), on_open(std::move(opened)) {}
 
   void to_host() {
     while (const auto datagram = tunnel.receive()) {
       const ExitNodeTarget target{datagram->target_address, datagram->target_port};
       try {
-        const auto& socket =
+        const auto& flow =
             flows.use({datagram->client_address, datagram->client_port, target}, [&] {
-              return HostUdpSocket::connect(exit_node_address_text(target.address), target.port);
+              Flow made{HostUdpSocket::connect(exit_node_address_text(target.address), target.port),
+                        nullptr};
+              if (on_open) made.kept = on_open(datagram->client_address, target);
+              return made;
             });
-        (void)socket->send(datagram->payload);
+        (void)flow.socket->send(datagram->payload);
       } catch (const std::exception&) {
         // No way to this address, or out of sockets. Drop the datagram, as a router
         // would.
@@ -132,18 +140,18 @@ struct ExitNodeUdp::Impl {
   void to_tunnel() {
     std::vector<HostUdpSocket*> sockets;
     sockets.reserve(flows.size());
-    flows.visit_all([&](const Key&, const auto& socket) {
-      sockets.push_back(socket.get());
+    flows.visit_all([&](const Key&, const Flow& flow) {
+      sockets.push_back(flow.socket.get());
       return false;
     });
     const auto ready = HostUdpSocket::wait_readable(sockets, std::chrono::milliseconds{0});
     std::size_t index = 0U;
-    flows.visit_all([&](const Key& key, const auto& socket) {
+    flows.visit_all([&](const Key& key, const Flow& flow) {
       if (!ready[index++]) return false;
       const auto& [client, client_port, target] = key;
       bool moved = false;
       for (int i = 0; i < kMaxUdpBurst; ++i) {
-        auto datagram = socket->receive();
+        auto datagram = flow.socket->receive();
         if (!datagram) break;
         moved = true;
         try {
@@ -158,7 +166,8 @@ struct ExitNodeUdp::Impl {
   }
 };
 
-ExitNodeUdp::ExitNodeUdp(UdpFlowLimits limits) : impl_(std::make_unique<Impl>(limits)) {}
+ExitNodeUdp::ExitNodeUdp(UdpFlowLimits limits, OnOpen on_open)
+    : impl_(std::make_unique<Impl>(limits, std::move(on_open))) {}
 ExitNodeUdp::~ExitNodeUdp() = default;
 void ExitNodeUdp::poll() {
   impl_->to_host();

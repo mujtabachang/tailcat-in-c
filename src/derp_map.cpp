@@ -82,6 +82,46 @@ std::string default_derp_map_url() {
   return url != nullptr && *url != '\0' ? url : "https://tailcat.dev/derpmap.json";
 }
 
+void set_derp_map_url(const std::string& url) {
+#ifdef _WIN32
+  const bool set = _putenv_s("TAILCAT_DERPMAP_URL", url.c_str()) == 0;
+#else
+  const bool set = setenv("TAILCAT_DERPMAP_URL", url.c_str(), 1) == 0;
+#endif
+  if (!set) throw std::runtime_error("cannot set the URL of the relay list");
+}
+
+DerpRegion region_for_address(DerpRegion region) {
+  region.region_code.clear();
+  if (region.nodes.size() > 1U) region.nodes.resize(1U);
+  for (auto& node : region.nodes) node.region_id = 0;
+  return region;
+}
+
+std::string derp_region_json(const DerpRegion& region) {
+  auto nodes = nlohmann::json::array();
+  for (const auto& node : region.nodes) {
+    nlohmann::json out{
+        {"Name", node.name}, {"RegionID", node.region_id}, {"HostName", node.host_name}};
+    if (!node.cert_name.empty()) out["CertName"] = node.cert_name;
+    if (!node.ipv4.empty()) out["IPv4"] = node.ipv4;
+    if (!node.ipv6.empty()) out["IPv6"] = node.ipv6;
+    if (node.stun_port != 0) out["STUNPort"] = node.stun_port;
+    if (node.derp_port != 0) out["DERPPort"] = node.derp_port;
+    if (node.insecure_for_tests) out["InsecureForTests"] = true;
+    nodes.push_back(std::move(out));
+  }
+  return nlohmann::json{{"RegionID", region.region_id},
+                        {"RegionCode", region.region_code},
+                        {"RegionName", region.region_name},
+                        {"Nodes", std::move(nodes)}}
+      .dump();
+}
+
+DerpRegion parse_derp_region_json(const std::string& text) {
+  return parse_region(nlohmann::json::parse(text), 0);
+}
+
 DerpMap fetch_derp_map(const std::string& url) {
   ensure_curl();
   CURL* curl = curl_easy_init();

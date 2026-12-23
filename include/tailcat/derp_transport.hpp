@@ -35,7 +35,7 @@ class DerpTransport {
   virtual void also_wait_for(std::vector<std::shared_ptr<HostUdpSocket>> /*sockets*/) {}
 
   // For transports that can also reach peers without the relay. The disco key is
-  // zero if it is not known yet.
+  // zero if it is not known yet. Call this again when a peer has started again.
   virtual void add_peer(const Key32& /*node*/, const Key32& /*disco*/) {}
   virtual void remove_peer(const Key32& /*node*/) {}
 };

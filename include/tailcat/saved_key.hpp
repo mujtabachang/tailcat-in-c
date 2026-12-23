@@ -16,6 +16,8 @@ struct SavedTailcatKey {
   NodeKeyPair identity;
   std::optional<Key32> preshared_key;
   std::int64_t region_id = 0;
+  // Relays that the key names itself, instead of a region_id of the relay list.
+  std::vector<DerpRegion> regions;
 };
 
 SavedTailcatKey new_saved_tailcat_key(bool use_psk = true,

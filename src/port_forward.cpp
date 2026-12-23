@@ -19,6 +19,7 @@ struct ServedTcpPorts::Impl {
     std::shared_ptr<LwipTcpStream> tunnel;
     HostTarget target;
     PendingHostStream host;
+    std::shared_ptr<void> kept;        // From on_open.
     std::unique_ptr<HostRelay> relay;  // Set once the host is connected.
     bool finished = false;
   };
@@ -26,6 +27,7 @@ struct ServedTcpPorts::Impl {
   std::shared_ptr<LwipTcpListener> listener;
   ChooseTarget choose_target;
   bool log_failures;
+  OnOpen on_open;
   std::vector<std::unique_ptr<Connection>> connections;
 
   void accept_new() {
@@ -33,7 +35,8 @@ struct ServedTcpPorts::Impl {
       try {
         const auto target = choose_target(tunnel->local_address(), tunnel->local_port());
         connections.push_back(std::make_unique<Connection>(
-            Connection{tunnel, target, PendingHostStream(target), nullptr}));
+            Connection{tunnel, target, PendingHostStream(target),
+                       on_open ? on_open(*tunnel) : nullptr, nullptr}));
       } catch (const std::exception&) {
         tunnel->close();  // No thread to connect with.
       }
@@ -66,9 +69,9 @@ struct ServedTcpPorts::Impl {
 };
 
 ServedTcpPorts::ServedTcpPorts(std::shared_ptr<LwipTcpListener> listener,
-                               ChooseTarget choose_target, bool log_failures)
-    : impl_(std::make_unique<Impl>(
-          Impl{std::move(listener), std::move(choose_target), log_failures, {}})) {}
+                               ChooseTarget choose_target, bool log_failures, OnOpen on_open)
+    : impl_(std::make_unique<Impl>(Impl{std::move(listener), std::move(choose_target),
+                                        log_failures, std::move(on_open), {}})) {}
 
 ServedTcpPorts::~ServedTcpPorts() = default;
 

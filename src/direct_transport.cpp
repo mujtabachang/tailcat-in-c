@@ -129,6 +129,8 @@ struct DirectTransport::Impl {
     Key32 node{};
     HostUdpEndpoint to;
     Clock::time_point at;
+    bool measured = false;  // By start_ping().
+    bool through_relay = false;
   };
 
   DerpTransport& relay;
@@ -142,6 +144,7 @@ struct DirectTransport::Impl {
   std::map<Key32, Key32> node_by_disco;
   std::map<HostUdpEndpoint, Key32> node_by_endpoint;  // Proven by a ping or pong.
   std::map<DiscoTransactionId, SentPing> pings;
+  std::optional<PingAnswer> ping_answer;
   std::deque<DerpFrame> inbox;
   std::size_t taken_from_inbox = 0U;  // Since the relay was last asked.
   std::uint64_t lost_paths = 0U;
@@ -287,23 +290,56 @@ struct DirectTransport::Impl {
     send_through_relay(node, peer, DiscoCallMeMaybe{own});
   }
 
+  // To every peer that a path is being looked for. That includes peers that asked
+  // for one before we had anything to send to them.
   void announce_to_all() {
     const auto now = Clock::now();
     for (const auto& [node, peer] : peers) {
-      if (active(peer, now) && !trusted(peer, now)) announce(node, peer);
+      const bool searching = peer.last_discovery != Clock::time_point{} &&
+                             now - peer.last_discovery < options.discovery_interval;
+      if ((active(peer, now) || searching) && !trusted(peer, now)) announce(node, peer);
     }
   }
 
-  void ping(const Key32& node, Peer& peer, const HostUdpEndpoint& to, Clock::time_point now) {
+  DiscoPing new_ping() const {
     DiscoPing message;
     randombytes_buf(message.id.data(), message.id.size());
     message.node_key = identity.public_key;
+    return message;
+  }
+
+  void ping(const Key32& node, Peer& peer, const HostUdpEndpoint& to, Clock::time_point now,
+            bool measured = false) {
+    const auto message = new_ping();
     if (const auto it = peer.candidates.find(to); it != peer.candidates.end()) {
       it->second.last_ping = now;
     }
     if (send_udp(to, seal_disco(disco, peer.disco, message)) == UdpSend::kSent) {
-      pings[message.id] = {node, to, now};
+      pings[message.id] = {node, to, now, measured};
     }
+  }
+
+  void measure(const Key32& node, Peer& peer, Clock::time_point now) {
+    ping_answer.reset();
+    if (peer.disco == Key32{}) return;
+    peer.last_send = now;  // Look for a direct path.
+    if (trusted(peer, now)) {
+      ping(node, peer, peer.best->endpoint, now, true);
+      return;
+    }
+    const auto message = new_ping();
+    pings[message.id] = {node, {}, now, true, true};
+    send_through_relay(node, peer, message);
+    for (const auto& [endpoint, candidate] : peer.candidates) {
+      ping(node, peer, endpoint, now, true);
+    }
+    if (wants_discovery(peer, now)) discover(node, peer, now);
+  }
+
+  void answered(const SentPing& sent, Clock::time_point now) {
+    if (!sent.measured || ping_answer) return;
+    ping_answer = {sent.through_relay ? std::nullopt : std::optional(sent.to),
+                   std::chrono::duration_cast<microseconds>(now - sent.at)};
   }
 
   // Remembers whose packets come from an address. Pings can be sent with a false
@@ -414,7 +450,8 @@ struct DirectTransport::Impl {
 
   void got_pong(const Key32& node, Peer& peer, const DiscoPong& message, Clock::time_point now) {
     const auto it = pings.find(message.id);
-    if (it == pings.end() || it->second.node != node) return;
+    if (it == pings.end() || it->second.node != node || it->second.through_relay) return;
+    answered(it->second, now);
     const DirectPath path{it->second.to,
                           std::chrono::duration_cast<microseconds>(now - it->second.at)};
     pings.erase(it);
@@ -487,6 +524,12 @@ struct DirectTransport::Impl {
       relay_address.address = {127, 3, 3, 40};
       relay_address.port = 1U;
       send_through_relay(node, peer, DiscoPong{asked->id, relay_address});
+    } else if (const auto* answer = std::get_if<DiscoPong>(&*message)) {
+      const auto sent = pings.find(answer->id);
+      if (sent != pings.end() && sent->second.node == node && sent->second.through_relay) {
+        answered(sent->second, Clock::now());
+        pings.erase(sent);
+      }
     }
     return true;
   }
@@ -632,7 +675,13 @@ std::uint64_t DirectTransport::reconnects() const noexcept {
 }
 
 void DirectTransport::add_peer(const Key32& node, const Key32& disco) {
-  impl_->set_disco(node, impl_->peers[node], disco);
+  auto& peer = impl_->peers[node];
+  impl_->set_disco(node, peer, disco);
+  // A program that has just started does not have the ports of its last run.
+  peer.best.reset();
+  peer.trusted_until = {};
+  peer.last_discovery = {};
+  peer.in_use = false;
 }
 
 void DirectTransport::remove_peer(const Key32& node) {
@@ -642,6 +691,15 @@ void DirectTransport::remove_peer(const Key32& node) {
   std::erase_if(impl_->node_by_endpoint, [&](const auto& entry) { return entry.second == node; });
   std::erase_if(impl_->pings, [&](const auto& entry) { return entry.second.node == node; });
   impl_->peers.erase(it);
+}
+
+void DirectTransport::start_ping(const Key32& node) {
+  const auto it = impl_->peers.find(node);
+  if (it != impl_->peers.end()) impl_->measure(node, it->second, Clock::now());
+}
+
+std::optional<DirectTransport::PingAnswer> DirectTransport::take_ping_answer() {
+  return std::exchange(impl_->ping_answer, std::nullopt);
 }
 
 std::optional<DirectPath> DirectTransport::path_to(const Key32& node) const {

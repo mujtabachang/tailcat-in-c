@@ -179,6 +179,13 @@ void test_replay_window() {
   }
 }
 
+// Upstream needs a packet between five seconds after our last announcement and the
+// next one. The network lab shows what happens; this keeps the reason from being lost.
+void test_leaves_time_for_upstream() {
+  require(tailcat::DirectOptions{}.discovery_interval >= 5s + 1s + 200ms,
+          "one packet per second can miss the gap that upstream needs");
+}
+
 void test_host_addresses() {
   for (const auto& it : tailcat::host_addresses()) {
     require(it.port == 0U, "an address of this computer has a port");
@@ -373,6 +380,29 @@ void test_finds_and_loses_path() {
 
 // A peer that comes back is known by its relay key alone. Its disco key arrives
 // with its first message through the relay.
+// The next run of a client with a saved key has the same keys, but another port.
+void test_peer_starts_again() {
+  Relay relay;
+  Peer a;
+  Peer b;
+  a.open(relay);
+  b.open(relay);
+  connect(a, b);
+  pump_until(a, b, [&] { return a.direct(b); }, "first direct path");
+  b.transport.reset();
+  // Nobody says that the old port is gone, as behind a NAT.
+  const auto silent = HostUdpSocket::bind("0.0.0.0", b.ports.back());
+  b.received.clear();
+  b.open(relay);
+  b.transport->add_peer(a.identity.public_key, a.disco);
+  a.transport->add_peer(b.identity.public_key, b.disco);  // As for each MEOW.
+  a.send(b, data_packet(2));
+  pump_until(a, b, [&] { return !b.received.empty(); }, "packet for a peer that started again", 1s);
+  pump_until(a, b, [&] { return a.direct(b); }, "direct path to a peer that started again");
+  require(a.transport->path_to(b.identity.public_key)->endpoint.port == b.ports.back(),
+          "kept the path to the port of an earlier run");
+}
+
 void test_learns_disco_key() {
   Relay relay;
   Peer a;
@@ -449,6 +479,46 @@ void test_disabled() {
   }
   require(!a.direct(b) && !b.direct(a) && b.ports.empty(), "used a path that is turned off");
   require(a.received.size() == 100U && b.received.size() == 101U, "the relay lost packets");
+}
+
+void test_ping() {
+  Relay relay;
+  Peer a;
+  Peer b;
+  a.open(relay);
+  b.open(relay);
+  a.transport->start_ping(b.identity.public_key);
+  require(!a.transport->take_ping_answer(), "an answer from a peer that is not known");
+  a.transport->add_peer(b.identity.public_key, b.disco);
+  b.transport->add_peer(a.identity.public_key, a.disco);
+
+  std::optional<DirectTransport::PingAnswer> answer;
+  const auto measure = [&] {
+    answer.reset();
+    a.transport->start_ping(b.identity.public_key);
+    pump_until(a, b, [&] { return (answer = a.transport->take_ping_answer()).has_value(); },
+               "answer to a ping");
+    require(!a.transport->take_ping_answer(), "a ping has one answer");
+  };
+  measure();
+  require(!answer->endpoint, "the first answer must come through the relay");
+  // Asking is enough to find a direct path.
+  pump_until(a, b, [&] { return a.direct(b); }, "direct path after a ping");
+  const auto forwarded = relay.forwarded;
+  measure();
+  require(answer->endpoint == a.transport->path_to(b.identity.public_key)->endpoint &&
+              answer->delay < 5s,
+          "the second answer must come over the direct path");
+  require(relay.forwarded == forwarded, "used the relay in spite of a direct path");
+
+  Peer c;
+  c.open(relay, false);
+  c.transport->add_peer(b.identity.public_key, b.disco);
+  b.transport->add_peer(c.identity.public_key, c.disco);
+  c.transport->start_ping(b.identity.public_key);
+  pump_until(c, b, [&] { return (answer = c.transport->take_ping_answer()).has_value(); },
+             "answer without direct paths");
+  require(!answer->endpoint, "used a path that is turned off");
 }
 
 // A firewall can block the first pair of ports for good. Here they are simply
@@ -557,7 +627,9 @@ void test_relay_gets_its_turn() {
 }
 
 // STUN: the public address is announced as well.
-void test_public_address() {
+// Either side can be the first to look for a path. A server often hears from a client
+// before it has anything to send.
+void check_public_address(bool peer_asks) {
   auto server = HostUdpSocket::bind("127.0.0.1", 0U);
   Relay relay;
   Peer a;
@@ -575,9 +647,16 @@ void test_public_address() {
   auto& inbox = relay.join(peer.public_key);
   DirectTransport transport(relay.join(a.identity.public_key), a.identity, std::move(options));
   transport.add_peer(peer.public_key, peer_disco.public_key);
-  transport.send_packet(peer.public_key, data_packet(1));
+  if (peer_asks) {
+    inbox.send_packet(a.identity.public_key,
+                      tailcat::seal_disco(peer_disco, a.disco, tailcat::DiscoCallMeMaybe{
+                                                                   {endpoint("127.0.0.1", 9)}}));
+  } else {
+    transport.send_packet(peer.public_key, data_packet(1));
+  }
 
-  const auto deadline = Clock::now() + 5s;
+  // Less than the time until the next round, which would announce it as well.
+  const auto deadline = Clock::now() + 3s;
   std::vector<HostUdpEndpoint> announced;
   int requests = 0;
   while (announced.size() < 2U) {
@@ -613,6 +692,9 @@ void test_public_address() {
           "announced the wrong addresses");
 }
 
+void test_public_address() { check_public_address(false); }
+void test_public_address_when_asked() { check_public_address(true); }
+
 }  // namespace
 
 int main() try {
@@ -628,16 +710,20 @@ int main() try {
       {"STUN address", test_stun_address},
       {"better path", test_better_path},
       {"replay window", test_replay_window},
+      {"leaves time for upstream", test_leaves_time_for_upstream},
       {"host addresses", test_host_addresses},
       {"finds and loses a path", test_finds_and_loses_path},
+      {"peer starts again", test_peer_starts_again},
       {"learns the disco key", test_learns_disco_key},
       {"strangers", test_strangers},
       {"disabled", test_disabled},
+      {"ping", test_ping},
       {"changes ports", test_changes_ports},
       {"limits calls", test_limits_calls},
       {"keeps addresses apart", test_keeps_addresses_apart},
       {"relay gets its turn", test_relay_gets_its_turn},
-      {"public address", test_public_address}};
+      {"public address", test_public_address},
+      {"public address when asked", test_public_address_when_asked}};
   for (const auto& [name, test] : tests) {
     test();
     std::cerr << name << ": ok\n";

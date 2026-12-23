@@ -30,7 +30,11 @@ class TailcatClientDataPlane {
   TailcatClientDataPlane(const TailcatClientDataPlane&) = delete;
   TailcatClientDataPlane& operator=(const TailcatClientDataPlane&) = delete;
 
-  void connect(std::chrono::milliseconds timeout = std::chrono::seconds(15));
+  // Returns how long the server took to answer the first message.
+  std::chrono::milliseconds connect(std::chrono::milliseconds timeout = std::chrono::seconds(15));
+  // Sends Tailscale's own kind of ping through the tunnel. The answer does not
+  // matter: upstream's servers look for a direct path only when they send something.
+  void nudge();
   std::shared_ptr<LwipTcpStream> dial(std::uint16_t port);
   // Reaches another address through the server, which must be an exit node.
   std::shared_ptr<LwipTcpStream> dial(const Ip6Address& address, std::uint16_t port);
@@ -77,8 +81,14 @@ class TailcatServerDataPlane {
   // See LwipStack::listen_where().
   std::shared_ptr<LwipTcpListener> listen_where(LwipStack::AcceptsPort accepts);
   std::shared_ptr<LwipUdpSocket> bind_udp(std::uint16_t port);
+  // See LwipStack::on_refused().
+  void on_refused(std::function<void(const Ip6Address&, std::uint16_t)> told);
   bool pump_for(std::chrono::milliseconds timeout);
 
+  // The client that has this address inside the tunnel.
+  std::optional<Key32> peer_at(const Ip6Address& address) const;
+  // See LwipStack::has_connection_to().
+  bool has_connection_to(const Ip6Address& address) const noexcept;
   std::size_t peer_count() const noexcept;
   bool has_peer(const Key32& node_public) const noexcept;
   bool peer_session_established(const Key32& node_public) const noexcept;

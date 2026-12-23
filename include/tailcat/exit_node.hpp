@@ -8,6 +8,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,7 +47,11 @@ class ExitNodeUdp {
   // DNS and QUIC make many short flows, so there may be more than usual.
   static constexpr std::size_t kMaxFlows = 512U;
 
-  explicit ExitNodeUdp(UdpFlowLimits limits = {.flows = kMaxFlows});
+  // Called for each new flow with the client and what it sends to. What it returns
+  // is kept until the flow ends.
+  using OnOpen = std::function<std::shared_ptr<void>(const Ip6Address&, const ExitNodeTarget&)>;
+
+  explicit ExitNodeUdp(UdpFlowLimits limits = {.flows = kMaxFlows}, OnOpen on_open = {});
   ~ExitNodeUdp();
   ExitNodeUdp(const ExitNodeUdp&) = delete;
   ExitNodeUdp& operator=(const ExitNodeUdp&) = delete;

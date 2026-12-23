@@ -4,7 +4,8 @@
 #include "tailcat/forward_command.hpp"
 
 #include "tailcat/address_resolver.hpp"
-#include "tailcat/crypto.hpp"
+#include "tailcat/arguments.hpp"
+#include "tailcat/client_session.hpp"
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
@@ -70,31 +71,26 @@ std::string remote_text(const Mapping& mapping) {
          " through the exit node";
 }
 
-DerpRegion resolve_forward_region(const ConnInfo& info) {
-  if (!info.regions.empty()) {
-    if (info.region_id != 0) {
-      for (const auto& region : info.regions) {
-        if (region.region_id == info.region_id) return region;
-      }
-    }
-    return info.regions.front();
-  }
-  if (info.region_id == 0) {
-    throw std::runtime_error("tailcat address contains no DERP region");
-  }
-  return region_by_id(fetch_derp_map(), info.region_id);
+std::string browser_url(const std::string& bind_address, std::uint16_t port) {
+  auto host = bind_address;
+  if (host == "0.0.0.0" || host == "::") host = "127.0.0.1";  // Every address.
+  if (host.find(':') != std::string::npos) host = '[' + host + ']';
+  return "http://" + host + ':' + std::to_string(port) + '/';
 }
 
 int run_forward_loop(std::string address_argument, std::string bind_address,
                      std::vector<TcpForwardMapping> mappings,
                      std::vector<UdpForwardMapping> udp_mappings, bool verbose,
-                     bool open_browser) {
+                     bool open_browser, const std::string& key_name) {
+  if (open_browser && (mappings.size() != 1U || !udp_mappings.empty())) {
+    throw std::invalid_argument("--open-browser requires exactly one TCP port mapping");
+  }
   const auto resolved = resolve_tailcat_address_argument(address_argument);
   const auto address = resolved.address;
   auto info = parse_tailcat_addr(address);
-  const auto region = resolve_forward_region(info);
+  const auto region = resolve_region(info);
   const auto node = primary_derp_node(region);
-  const auto identity = generate_node_key();
+  const auto identity = runtime_identity(key_name);
 
   if (verbose) {
     if (resolved.via_dns) {
@@ -129,11 +125,8 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
   }
 
   if (open_browser) {
-    if (!forwarder || forwarder->mappings().size() != 1U) {
-      throw std::runtime_error("browse requires exactly one forward mapping");
-    }
-    const auto port = forwarder->mappings().front().local_port;
-    const auto url = std::string("http://127.0.0.1:") + std::to_string(port) + "/";
+    const auto url =
+        browser_url(bind_address, forwarder->mappings().front().local_port);
     std::cerr << "# opening " << url << '\n';
     open_system_url(url);
   }
@@ -147,19 +140,22 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
 
 }  // namespace
 
-int run_forward_command(const std::vector<std::string>& args, bool verbose) {
+int run_forward_command(const std::vector<std::string>& args, bool verbose,
+                        std::string_view key_name) {
   std::string bind_address = "127.0.0.1";
   std::string address;
   std::vector<TcpForwardMapping> mappings;
   std::vector<UdpForwardMapping> udp_mappings;
+  bool open_browser = false;
 
-  for (const auto& arg : args) {
-    constexpr std::string_view prefix = "--bind=";
-    if (arg.rfind(prefix, 0) == 0) {
-      bind_address = arg.substr(prefix.size());
-      if (bind_address.empty()) {
-        throw std::invalid_argument("--bind requires an address");
-      }
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (const auto bind = take_option(args, i, "--bind")) {
+      bind_address = *bind;
+      continue;
+    }
+    const auto& arg = args[i];
+    if (const auto open = take_switch(arg, "--open-browser")) {
+      open_browser = *open;
       continue;
     }
     if (!arg.empty() && arg[0] == '-') {
@@ -188,10 +184,12 @@ int run_forward_command(const std::vector<std::string>& args, bool verbose) {
         "forward requires one or more [local:]remote[/udp] or local:ip:remote[/udp] mappings");
   }
   return run_forward_loop(std::move(address), std::move(bind_address),
-                          std::move(mappings), std::move(udp_mappings), verbose, false);
+                          std::move(mappings), std::move(udp_mappings), verbose, open_browser,
+                          std::string(key_name));
 }
 
-int run_browse_command(const std::vector<std::string>& args, bool verbose) {
+int run_browse_command(const std::vector<std::string>& args, bool verbose,
+                       std::string_view key_name) {
   if (args.empty() || args.size() > 2U) {
     throw std::invalid_argument("browse requires <tc-address-or-dns-name> [remote-port]");
   }
@@ -201,7 +199,7 @@ int run_browse_command(const std::vector<std::string>& args, bool verbose) {
   std::vector<TcpForwardMapping> mappings;
   mappings.push_back(TcpForwardMapping{0U, remote_port});
   return run_forward_loop(args[0], "127.0.0.1", std::move(mappings), {}, verbose,
-                          true);
+                          true, std::string(key_name));
 }
 
 }  // namespace tailcat
