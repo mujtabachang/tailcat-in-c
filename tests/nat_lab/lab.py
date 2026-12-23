@@ -173,6 +173,15 @@ def try_options():
     except subprocess.TimeoutExpired:
         pass
     check('end of the pipe', pipe.returncode == 0 and 'to the pipe' in read('pipe'), read('pipe')[-300:])
+    if srv == cli == 'cpp':
+        # A command that stops reading must not end the server, and "yes" must still end
+        # once nobody reads its output.
+        ssh = start(S, 'ssh', BIN[srv], '--key=new', 'serve', 'no-auth-ssh')
+        address = find('ssh', r'(tc[\w-]{40,})')
+        r = run(C, BIN[cli], 'ssh', address, 'exec 0<&-; sleep 1; echo end', data='x' * 3_000_000)
+        check('ssh command without input', r.stdout == 'end\n', r)
+        r = run(C, BIN[cli], 'ssh', address, 'yes | head -1; echo end')
+        check('ssh after it', ssh.poll() is None and r.stdout == 'y\nend\n' and 'roken pipe' not in r.stderr, r)
     print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
     return not bad
 
