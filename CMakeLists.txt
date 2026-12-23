@@ -342,18 +342,9 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_sftp_server_tests PRIVATE tailcat_core)
     add_test(NAME tailcat_sftp_server COMMAND tailcat_sftp_server_tests)
 
-    set(TAILCAT_TEST_TARGETS
-      tailcat_tests tailcat_address_resolver_tests tailcat_protocol_tests
-      tailcat_ip_tests tailcat_lwip_tests tailcat_lwip_tcp_tests
-      tailcat_lwip_udp_tests tailcat_derp_tests tailcat_derp_http_tests tailcat_derp_reconnect_tests
-      tailcat_rendezvous_tests
-      tailcat_wireguard_tests tailcat_wireguard_derp_tests
-      tailcat_wireguard_rekey_tests
-      tailcat_data_plane_tests tailcat_server_peers_tests
-      tailcat_host_tcp_tests tailcat_ssh_command_tests
-      tailcat_ssh_authorized_keys_tests tailcat_saved_key_tests
-      tailcat_socks_command_tests tailcat_sftp_server_tests
-      tailcat_bounded_io_tests tailcat_host_relay_tests)
+    # Every test above, so that a new one cannot miss these options.
+    get_property(TAILCAT_TEST_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    list(FILTER TAILCAT_TEST_TARGETS INCLUDE REGEX "^tailcat_(.*_)?tests$")
     foreach(test_target IN LISTS TAILCAT_TEST_TARGETS)
       if(MINGW)
         # Link like the tailcat executable. Otherwise the tests load whichever
