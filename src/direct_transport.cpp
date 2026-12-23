@@ -636,7 +636,13 @@ std::uint64_t DirectTransport::reconnects() const noexcept {
 }
 
 void DirectTransport::add_peer(const Key32& node, const Key32& disco) {
-  impl_->set_disco(node, impl_->peers[node], disco);
+  auto& peer = impl_->peers[node];
+  impl_->set_disco(node, peer, disco);
+  // A program that has just started does not have the ports of its last run.
+  peer.best.reset();
+  peer.trusted_until = {};
+  peer.last_discovery = {};
+  peer.in_use = false;
 }
 
 void DirectTransport::remove_peer(const Key32& node) {

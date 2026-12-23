@@ -373,6 +373,29 @@ void test_finds_and_loses_path() {
 
 // A peer that comes back is known by its relay key alone. Its disco key arrives
 // with its first message through the relay.
+// The next run of a client with a saved key has the same keys, but another port.
+void test_peer_starts_again() {
+  Relay relay;
+  Peer a;
+  Peer b;
+  a.open(relay);
+  b.open(relay);
+  connect(a, b);
+  pump_until(a, b, [&] { return a.direct(b); }, "first direct path");
+  b.transport.reset();
+  // Nobody says that the old port is gone, as behind a NAT.
+  const auto silent = HostUdpSocket::bind("0.0.0.0", b.ports.back());
+  b.received.clear();
+  b.open(relay);
+  b.transport->add_peer(a.identity.public_key, a.disco);
+  a.transport->add_peer(b.identity.public_key, b.disco);  // As for each MEOW.
+  a.send(b, data_packet(2));
+  pump_until(a, b, [&] { return !b.received.empty(); }, "packet for a peer that started again", 1s);
+  pump_until(a, b, [&] { return a.direct(b); }, "direct path to a peer that started again");
+  require(a.transport->path_to(b.identity.public_key)->endpoint.port == b.ports.back(),
+          "kept the path to the port of an earlier run");
+}
+
 void test_learns_disco_key() {
   Relay relay;
   Peer a;
@@ -642,6 +665,7 @@ int main() try {
       {"replay window", test_replay_window},
       {"host addresses", test_host_addresses},
       {"finds and loses a path", test_finds_and_loses_path},
+      {"peer starts again", test_peer_starts_again},
       {"learns the disco key", test_learns_disco_key},
       {"strangers", test_strangers},
       {"disabled", test_disabled},
