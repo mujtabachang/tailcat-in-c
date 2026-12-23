@@ -119,6 +119,16 @@ bool accepted_env(std::string_view key) {
   return key == "TERM" || key == "LANG" || key.rfind("LC_", 0) == 0;
 }
 
+#ifndef _WIN32
+// Writing to a command that no longer reads would otherwise end the whole server,
+// with the sessions of all other clients. Pipes have no option for this, unlike
+// sockets.
+void ignore_broken_pipes() { (void)signal(SIGPIPE, SIG_IGN); }
+// Programs inherit what is ignored, but expect to end when nobody reads their output.
+// Call this between fork() and exec().
+void restore_broken_pipes() { (void)signal(SIGPIPE, SIG_DFL); }
+#endif
+
 class ChildProcess {
  public:
   ChildProcess() = default;
@@ -205,6 +215,7 @@ class ChildProcess {
           _exit(127);
         }
         if (slave > STDERR_FILENO) close(slave);
+        restore_broken_pipes();
         for (const auto& [key, value] : environment) setenv(key.c_str(), value.c_str(), 1);
         const auto home = env_value("HOME");
         if (!home.empty()) (void)chdir(home.c_str());
@@ -237,6 +248,7 @@ class ChildProcess {
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
+        restore_broken_pipes();
         for (const auto& [key, value] : environment) setenv(key.c_str(), value.c_str(), 1);
         const auto home = env_value("HOME");
         if (!home.empty()) (void)chdir(home.c_str());
@@ -863,7 +875,11 @@ struct EmbeddedSshServer::Impl {
 
 EmbeddedSshServer::EmbeddedSshServer(TailcatServerDataPlane& data_plane,
                                      EmbeddedSshOptions options)
-    : impl_(std::make_unique<Impl>(data_plane, std::move(options))) {}
+    : impl_(std::make_unique<Impl>(data_plane, std::move(options))) {
+#ifndef _WIN32
+  ignore_broken_pipes();
+#endif
+}
 EmbeddedSshServer::~EmbeddedSshServer() = default;
 void EmbeddedSshServer::poll() { impl_->poll(); }
 
