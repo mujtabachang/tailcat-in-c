@@ -182,6 +182,9 @@ add_library(tailcat_core STATIC
   src/duration.cpp
   src/embedded_ssh.cpp
   src/exec_service.cpp
+  src/perf.cpp
+  src/perf_command.cpp
+  src/server_ping.cpp
   src/exit_node.cpp
   src/extra_commands.cpp
   src/forward_command.cpp
@@ -350,6 +353,11 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_client_network_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_client_network COMMAND tailcat_client_network_tests)
     set_tests_properties(tailcat_client_network PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_perf_tests tests/perf_test.cpp)
+    target_link_libraries(tailcat_perf_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_perf COMMAND tailcat_perf_tests)
+    set_tests_properties(tailcat_perf PROPERTIES TIMEOUT 60)
 
     add_executable(tailcat_exec_tests tests/exec_test.cpp)
     target_link_libraries(tailcat_exec_tests PRIVATE tailcat_core Threads::Threads)

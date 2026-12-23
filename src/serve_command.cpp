@@ -18,6 +18,8 @@
 #include "tailcat/exit_node.hpp"
 #include "tailcat/host_udp.hpp"
 #include "tailcat/nearest_relay.hpp"
+#include "tailcat/perf.hpp"
+#include "tailcat/perf_command.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/port_forward.hpp"
 #include "tailcat/protocol.hpp"
@@ -399,7 +401,8 @@ int run_pipe_server(const ServeArguments& args, const ServerOptions& options) {
 int run_serve_command(const std::vector<std::string>& args, const ServerOptions& options) {
   const auto arguments = parse_serve_arguments(args, options.serve_list);
   const auto& spec = arguments.spec;
-  if (!arguments.embedded_ssh() && !spec.serves_tcp() && spec.udp_targets.empty()) {
+  if (!arguments.embedded_ssh() && !spec.serves_tcp() && !spec.perf() &&
+      spec.udp_targets.empty()) {
     return run_pipe_server(arguments, options);
   }
   // Read before the server starts, because this can fail.
@@ -415,6 +418,7 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
   std::unique_ptr<ServedTcpPorts> forwarding;
   std::unique_ptr<ServedUdpPorts> udp_forwarding;
   std::unique_ptr<ExitNodeUdp> exit_node_udp;
+  std::unique_ptr<PerfServer> perf;
   if (arguments.embedded_ssh()) {
     EmbeddedSshOptions ssh;
     // Alone, the file service relies on the Tailcat address and --allow, like
@@ -489,6 +493,26 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
                                                       std::move(on_open));
   }
 
+  if (spec.perf()) {
+    PerfServerOptions test;
+    test.on_result = [](const std::string& client, const PerfResult& result) {
+      std::cerr << "# perf test from " << client << ": " << perf_summary(result) << '\n';
+    };
+    if (options.verbose) {
+      test.log = [](const std::string& message) { std::cerr << "# perf: " << message << '\n'; };
+    }
+    if (server.log) {
+      test.on_open = [&](const LwipTcpStream& stream) { return server.log_open(stream, "perf"); };
+      test.on_open_udp = [&](const Ip6Address& client) {
+        return server.log->open(client,
+                                "proto=udp port=" + std::to_string(kPerfPort) + " service=perf");
+      };
+    }
+    // Its own listener, which comes before that for all other ports.
+    perf = std::make_unique<PerfServer>(data.listen(kPerfPort), data.bind_udp(kPerfPort),
+                                        std::move(test));
+  }
+
   if (arguments.files) {
     std::cerr << "# Serving files from " << arguments.files->directory << " ("
               << file_serve_mode_name(arguments.files->mode) << ")\n";
@@ -498,6 +522,9 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
   }
   if (command) {
     std::cerr << "# Running " << command_text(arguments.command) << " for each connection\n";
+  }
+  if (perf) {
+    std::cerr << "# Accepting perf tests on TCP and UDP port " << kPerfPort << '\n';
   }
   if (spec.exit_node()) {
     std::cerr << "# Exit node: clients can reach every address that this computer can, and all of "
@@ -532,7 +559,10 @@ int run_serve_command(const std::vector<std::string>& args, const ServerOptions&
   }
 
   for (;;) {
-    (void)data.pump_for(10ms);
+    auto wait = perf ? perf->next_poll() : 10ms;
+    const int packets = perf && perf->testing() ? kPerfPacketsPerTurn : 1;
+    for (int i = 0; i < packets && data.pump_for(wait); ++i) wait = 0ms;
+    if (perf) perf->poll();
     if (embedded_ssh) embedded_ssh->poll();
     if (forwarding) forwarding->poll();
     if (command) command->poll();

@@ -3,6 +3,8 @@
 
 #include "tailcat/serve_spec.hpp"
 
+#include "tailcat/perf.hpp"
+
 #include "tailcat/host_udp.hpp"
 #include "tailcat/udp_forward.hpp"
 
@@ -104,13 +106,9 @@ void add_item(ServeSpec& spec, std::string_view item) {
     return;
   }
   if (item == "ssh" || item == "no-auth-ssh" || item == "files" || item == "exec" ||
-      item == "exit-node") {
+      item == "exit-node" || item == "perf") {
     spec.services.emplace(item);
     return;
-  }
-  if (item == "perf") {
-    throw std::invalid_argument("the " + quoted(item) +
-                                " service of upstream Tailcat is not supported yet");
   }
   if (auto socket = parse_socket(item)) {
     if (spec.other_ports) {
@@ -188,6 +186,10 @@ void check_serve_spec(const ServeSpec& spec) {
       throw std::invalid_argument("a Unix socket for all other ports cannot be combined with the " +
                                   service + " service, which also accepts all ports");
     }
+  }
+  if (spec.perf() && (spec.tcp_ports[kPerfPort] || spec.udp_targets.contains(kPerfPort))) {
+    throw std::invalid_argument("port " + std::to_string(kPerfPort) +
+                                " is used by the perf service and cannot be served otherwise");
   }
   if (spec.other_ports && spec.tcp_ports.count() == 65535U) {
     throw std::invalid_argument(

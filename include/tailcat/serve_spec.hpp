@@ -24,7 +24,7 @@ struct ServeSpec {
   // A Unix socket for all TCP ports that are not served otherwise.
   std::optional<HostTarget> other_ports;
   std::map<std::uint16_t, HostTarget> udp_targets;
-  // ssh, no-auth-ssh, files, exec, exit-node
+  // ssh, no-auth-ssh, files, exec, exit-node, perf
   std::set<std::string, std::less<>> services;
 
   // Whether clients may use this computer to reach every address that it can. That
@@ -32,6 +32,8 @@ struct ServeSpec {
   bool exit_node() const { return services.contains("exit-node"); }
   // Whether a command runs for each connection to a port not served otherwise.
   bool exec() const { return services.contains("exec"); }
+  // Whether clients may measure the throughput, on kPerfPort.
+  bool perf() const { return services.contains("perf"); }
   bool runs_command(std::uint16_t port) const { return exec() && !tcp_ports[port]; }
   bool serves_tcp() const { return tcp_ports.any() || other_ports || exec() || exit_node(); }
   bool serves_tcp(std::uint16_t port) const {
@@ -43,7 +45,7 @@ struct ServeSpec {
 // Adds one argument of "tailcat serve" to the spec. It is a list separated by
 // commas, in upstream's syntax:
 //
-//   ssh, no-auth-ssh, files, exec, exit-node
+//   ssh, no-auth-ssh, files, exec, exit-node, perf
 //                             a service
 //   all                       every TCP port
 //   8080, 8000-8010           a TCP port, or a range with both ends
