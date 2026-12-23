@@ -163,6 +163,9 @@ void configure_stream(const std::shared_ptr<LwipTcpStream::Impl>& stream) {
   tcp_sent(stream->pcb, stream_sent);
   tcp_err(stream->pcb, stream_error);
   tcp_poll(stream->pcb, stream_poll, 2);
+  // Without this, a small message waits until the one before it is acknowledged, which can
+  // take a quarter of a second. Upstream does not wait either.
+  tcp_nagle_disable(stream->pcb);
   // A peer that vanishes sends no FIN. After two quiet hours lwIP probes it, and
   // drops the connection if nothing answers for about eleven minutes.
   ip_set_option(stream->pcb, SOF_KEEPALIVE);

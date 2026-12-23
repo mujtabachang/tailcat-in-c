@@ -148,6 +148,41 @@ void test_large_transfers(tailcat::LwipStack& stack,
   for (int i = 0; i < 100; ++i) step();
 }
 
+// Small messages leave at once, also while nobody has acknowledged the one before.
+void test_small_messages(tailcat::LwipStack& stack, std::deque<std::vector<std::uint8_t>>& wire,
+                         const tailcat::Ip6Address& local) {
+  auto step = [&] {
+    stack.poll();
+    for (auto count = wire.size(); count > 0U; --count) {
+      const auto packet = std::move(wire.front());
+      wire.pop_front();
+      stack.input_ip(packet);
+    }
+  };
+  auto listener = stack.listen(24569);
+  const auto client = stack.connect(local, 24569);
+  std::shared_ptr<tailcat::LwipTcpStream> server;
+  for (int i = 0; i < 1000 && !server; ++i) {
+    step();
+    server = listener->accept();
+  }
+  assert(server && client->connected());
+  for (int i = 0; i < 10; ++i) step();
+  for (const auto& stream : {client, server}) {
+    assert(wire.empty());
+    for (std::uint8_t i = 1U; i <= 3U; ++i) assert(stream->write({&i, 1U}) == 1U);
+    assert(wire.size() == 3U);
+    step();
+    step();
+  }
+  assert(client->read_available() == (std::vector<std::uint8_t>{1U, 2U, 3U}));
+  assert(server->read_available() == (std::vector<std::uint8_t>{1U, 2U, 3U}));
+  client->close();
+  server->close();
+  listener->close();
+  for (int i = 0; i < 100; ++i) step();
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +238,7 @@ int main() {
   client->close();
   listener->close();
 
+  test_small_messages(stack, wire, local);
   test_large_transfers(stack, wire, local);
   return 0;
 }

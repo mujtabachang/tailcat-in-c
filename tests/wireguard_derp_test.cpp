@@ -141,5 +141,10 @@ int main() {
   assert(received_reply.has_value());
   assert(*received_reply == reply);
 
+  // Without waiting, for a loop that also has something to send.
+  server.send_ip_packet(reply);
+  assert(client.pump_for(0ms) == reply);
+  assert(!client.pump_for(0ms));
+
   return 0;
 }
