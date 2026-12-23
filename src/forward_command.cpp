@@ -12,10 +12,12 @@
 #include "tailcat/local_forward.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/protocol.hpp"
+#include "tailcat/udp_forward.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -68,7 +70,8 @@ DerpRegion resolve_forward_region(const ConnInfo& info) {
 }
 
 int run_forward_loop(std::string address_argument, std::string bind_address,
-                     std::vector<TcpForwardMapping> mappings, bool verbose,
+                     std::vector<TcpForwardMapping> mappings,
+                     std::vector<UdpForwardMapping> udp_mappings, bool verbose,
                      bool open_browser) {
   const auto resolved = resolve_tailcat_address_argument(address_argument);
   const auto address = resolved.address;
@@ -91,18 +94,28 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
   ReconnectingDerpTransport relay(derp, log_relay_change);
   TailcatClientDataPlane data(relay, identity, std::move(info));
   data.connect(15s);
-  LocalTcpForwarder forwarder(data, std::move(mappings), bind_address);
-
-  for (const auto& mapping : forwarder.mappings()) {
-    std::cerr << "# forwarding " << bind_address << ':' << mapping.local_port
-              << " -> tailcat:" << mapping.remote_port << '\n';
+  std::optional<LocalTcpForwarder> forwarder;
+  if (!mappings.empty()) {
+    forwarder.emplace(data, std::move(mappings), bind_address);
+    for (const auto& mapping : forwarder->mappings()) {
+      std::cerr << "# forwarding " << bind_address << ':' << mapping.local_port
+                << " -> tailcat:" << mapping.remote_port << '\n';
+    }
+  }
+  std::optional<LocalUdpForwarder> udp_forwarder;
+  if (!udp_mappings.empty()) {
+    udp_forwarder.emplace(data.server_address(), std::move(udp_mappings), bind_address);
+    for (const auto& mapping : udp_forwarder->mappings()) {
+      std::cerr << "# forwarding " << bind_address << ':' << mapping.local_port
+                << "/udp -> tailcat:" << mapping.remote_port << "/udp\n";
+    }
   }
 
   if (open_browser) {
-    if (forwarder.mappings().size() != 1U) {
+    if (!forwarder || forwarder->mappings().size() != 1U) {
       throw std::runtime_error("browse requires exactly one forward mapping");
     }
-    const auto port = forwarder.mappings().front().local_port;
+    const auto port = forwarder->mappings().front().local_port;
     const auto url = std::string("http://127.0.0.1:") + std::to_string(port) + "/";
     std::cerr << "# opening " << url << '\n';
     open_system_url(url);
@@ -110,7 +123,8 @@ int run_forward_loop(std::string address_argument, std::string bind_address,
 
   for (;;) {
     (void)data.pump_for(10ms);
-    forwarder.poll();
+    if (forwarder) forwarder->poll();
+    if (udp_forwarder) udp_forwarder->poll();
   }
 }
 
@@ -120,6 +134,7 @@ int run_forward_command(const std::vector<std::string>& args, bool verbose) {
   std::string bind_address = "127.0.0.1";
   std::string address;
   std::vector<TcpForwardMapping> mappings;
+  std::vector<UdpForwardMapping> udp_mappings;
 
   for (const auto& arg : args) {
     constexpr std::string_view prefix = "--bind=";
@@ -136,19 +151,26 @@ int run_forward_command(const std::vector<std::string>& args, bool verbose) {
     if (address.empty()) {
       address = arg;
     } else {
-      mappings.push_back(parse_mapping(arg));
+      std::string_view text = arg;
+      const bool udp = take_udp_suffix(text);
+      const auto mapping = parse_mapping(text);
+      if (udp) {
+        udp_mappings.push_back({mapping.local_port, mapping.remote_port});
+      } else {
+        mappings.push_back(mapping);
+      }
     }
   }
 
   if (address.empty()) {
     throw std::invalid_argument("forward requires a <tc-address-or-dns-name>");
   }
-  if (mappings.empty()) {
+  if (mappings.empty() && udp_mappings.empty()) {
     throw std::invalid_argument(
-        "forward requires one or more [local:]remote port mappings");
+        "forward requires one or more [local:]remote[/udp] port mappings");
   }
   return run_forward_loop(std::move(address), std::move(bind_address),
-                          std::move(mappings), verbose, false);
+                          std::move(mappings), std::move(udp_mappings), verbose, false);
 }
 
 int run_browse_command(const std::vector<std::string>& args, bool verbose) {
@@ -160,7 +182,7 @@ int run_browse_command(const std::vector<std::string>& args, bool verbose) {
                                : static_cast<std::uint16_t>(80U);
   std::vector<TcpForwardMapping> mappings;
   mappings.push_back(TcpForwardMapping{0U, remote_port});
-  return run_forward_loop(args[0], "127.0.0.1", std::move(mappings), verbose,
+  return run_forward_loop(args[0], "127.0.0.1", std::move(mappings), {}, verbose,
                           true);
 }
 

@@ -75,8 +75,11 @@ namespace {
 void udp_received(void* arg, udp_pcb*, pbuf* p, const ip_addr_t* address,
                   u16_t port) {
   auto* socket = static_cast<LwipUdpSocket::Impl*>(arg);
+  // Nobody may be reading. Then drop new datagrams instead of filling memory.
+  constexpr std::size_t max_waiting = 1024U;
   if (p == nullptr) return;
-  if (socket == nullptr || address == nullptr || !IP_IS_V6(address)) {
+  if (socket == nullptr || address == nullptr || !IP_IS_V6(address) ||
+      socket->received.size() >= max_waiting) {
     pbuf_free(p);
     return;
   }
@@ -86,7 +89,8 @@ void udp_received(void* arg, udp_pcb*, pbuf* p, const ip_addr_t* address,
     datagram.remote_address = from_lwip_ip(address);
     datagram.remote_port = port;
     datagram.payload.resize(static_cast<std::size_t>(p->tot_len));
-    if (pbuf_copy_partial(p, datagram.payload.data(), p->tot_len, 0) != p->tot_len) {
+    if (p->tot_len != 0U &&
+        pbuf_copy_partial(p, datagram.payload.data(), p->tot_len, 0) != p->tot_len) {
       pbuf_free(p);
       return;
     }

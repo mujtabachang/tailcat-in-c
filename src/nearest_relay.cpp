@@ -3,20 +3,10 @@
 
 #include "tailcat/nearest_relay.hpp"
 
+#include "tailcat/host_udp.hpp"
+
 #include <curl/curl.h>
 #include <sodium.h>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <cstring>
@@ -62,81 +52,9 @@ microseconds shortest(const Delays& delays) {
   return best;
 }
 
-class UdpSocket {
- public:
-#ifdef _WIN32
-  using Native = SOCKET;
-  static constexpr Native kInvalid = INVALID_SOCKET;
-#else
-  using Native = int;
-  static constexpr Native kInvalid = -1;
-#endif
-
-  explicit UdpSocket(int family) : socket_(::socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
-    if (socket_ == kInvalid) return;
-    // A ready socket may still have nothing to read, so reads must not wait.
-#ifdef _WIN32
-    u_long nonblocking = 1;
-    const bool ok = ::ioctlsocket(socket_, FIONBIO, &nonblocking) == 0;
-#else
-    const int flags = ::fcntl(socket_, F_GETFL, 0);
-    const bool ok = flags >= 0 && ::fcntl(socket_, F_SETFL, flags | O_NONBLOCK) == 0;
-#endif
-    if (!ok) close();
-  }
-  UdpSocket(const UdpSocket&) = delete;
-  UdpSocket& operator=(const UdpSocket&) = delete;
-  ~UdpSocket() { close(); }
-
-  bool valid() const noexcept { return socket_ != kInvalid; }
-  Native native() const noexcept { return socket_; }
-
-  // Whether anything was sent. Windows cannot poll or read a socket before that.
-  bool used() const noexcept { return used_; }
-
-  bool send(std::span<const std::uint8_t> data, const sockaddr_storage& to, socklen_t size) {
-    const bool sent = ::sendto(socket_, reinterpret_cast<const char*>(data.data()),
-#ifdef _WIN32
-                    static_cast<int>(data.size()),
-#else
-                    data.size(),
-#endif
-                    0, reinterpret_cast<const sockaddr*>(&to), size) >= 0;
-    used_ = used_ || sent;
-    return sent;
-  }
-
-  std::size_t receive(std::span<std::uint8_t> out) {
-    const auto n = ::recv(socket_, reinterpret_cast<char*>(out.data()),
-#ifdef _WIN32
-                          static_cast<int>(out.size()),
-#else
-                          out.size(),
-#endif
-                          0);
-    return n > 0 ? static_cast<std::size_t>(n) : 0U;
-  }
-
- private:
-  void close() noexcept {
-    if (socket_ == kInvalid) return;
-#ifdef _WIN32
-    (void)::closesocket(socket_);
-#else
-    (void)::close(socket_);
-#endif
-    socket_ = kInvalid;
-  }
-
-  Native socket_;
-  bool used_ = false;
-};
-
 struct UdpTarget {
   std::int64_t region_id = 0;
-  UdpSocket* socket = nullptr;
-  sockaddr_storage address{};
-  socklen_t size = 0;
+  HostUdpEndpoint endpoint;
 };
 
 struct SentProbe {
@@ -149,36 +67,22 @@ Delays measure_over_udp(const DerpMap& map, milliseconds timeout) {
   constexpr int rounds = 3;
   constexpr milliseconds round_gap{150};
 
-  UdpSocket v4(AF_INET);
-  UdpSocket v6(AF_INET6);
+  const auto v4 = HostUdpSocket::open(false);
+  const auto v6 = HostUdpSocket::open(true);
   std::vector<UdpTarget> targets;
   for (const auto& region : map.regions) {
     if (region.nodes.empty()) continue;
     const auto& node = region.nodes.front();  // The one a server would use.
     const auto port = node.stun_port == 0 ? kDefaultStunPort : node.stun_port;
     if (port < 0 || port > 65535) continue;  // A negative port turns this off.
-    const auto network_port = htons(static_cast<std::uint16_t>(port));
-    UdpTarget target;
-    target.region_id = region.region_id;
-    auto* in4 = reinterpret_cast<sockaddr_in*>(&target.address);
-    if (v4.valid() && ::inet_pton(AF_INET, node.ipv4.c_str(), &in4->sin_addr) == 1) {
-      in4->sin_family = AF_INET;
-      in4->sin_port = network_port;
-      target.socket = &v4;
-      target.size = sizeof(sockaddr_in);
-      targets.push_back(target);
-    }
-    target.address = {};
-    auto* in6 = reinterpret_cast<sockaddr_in6*>(&target.address);
-    if (v6.valid() && ::inet_pton(AF_INET6, node.ipv6.c_str(), &in6->sin6_addr) == 1) {
-      in6->sin6_family = AF_INET6;
-      in6->sin6_port = network_port;
-      target.socket = &v6;
-      target.size = sizeof(sockaddr_in6);
-      targets.push_back(target);
+    for (const bool ipv6 : {false, true}) {
+      const auto endpoint = parse_host_udp_endpoint(ipv6 ? node.ipv6 : node.ipv4, ipv6,
+                                                    static_cast<std::uint16_t>(port));
+      if (endpoint && (ipv6 ? v6 : v4)) targets.push_back({region.region_id, *endpoint});
     }
   }
 
+  std::vector<HostUdpSocket*> sockets;  // Those that have sent something.
   Delays delays;
   std::map<StunTransactionId, SentProbe> waiting;
   const auto started = Clock::now();
@@ -193,7 +97,11 @@ Delays measure_over_udp(const DerpMap& map, milliseconds timeout) {
         randombytes_buf(id.data(), id.size());
         const auto request = make_stun_request(id);
         const auto at = Clock::now();
-        if (!target.socket->send(request, target.address, target.size)) continue;
+        auto* socket = (target.endpoint.ipv6 ? v6 : v4).get();
+        if (!socket->send_to(target.endpoint, request)) continue;
+        if (std::find(sockets.begin(), sockets.end(), socket) == sockets.end()) {
+          sockets.push_back(socket);
+        }
         waiting[id] = {target.region_id, at};
         sent = true;
       }
@@ -214,38 +122,21 @@ Delays measure_over_udp(const DerpMap& map, milliseconds timeout) {
       return delays;
     }
 
-    const auto wait = std::chrono::ceil<milliseconds>(deadline - now).count();
-#ifdef _WIN32
-    WSAPOLLFD ready[2]{};
-#else
-    pollfd ready[2]{};
-#endif
-    unsigned count = 0;
-    UdpSocket* sockets[2]{};
-    for (auto* socket : {&v4, &v6}) {
-      if (!socket->used()) continue;
-      ready[count].fd = socket->native();
-      ready[count].events = POLLIN;
-      sockets[count++] = socket;
-    }
-    if (count == 0U) return delays;
-#ifdef _WIN32
-    (void)WSAPoll(ready, count, static_cast<int>(wait));
-#else
-    (void)::poll(ready, count, static_cast<int>(wait));
-#endif
+    const auto ready =
+        HostUdpSocket::wait_readable(sockets, std::chrono::ceil<milliseconds>(deadline - now));
     now = Clock::now();
-    for (unsigned i = 0; i < count; ++i) {
-      if (ready[i].revents == 0) continue;
-      std::array<std::uint8_t, 1500> packet;
-      const auto size = sockets[i]->receive(packet);
-      StunTransactionId id{};
-      if (!parse_stun_response(std::span(packet).first(size), id)) continue;
-      const auto it = waiting.find(id);
-      if (it == waiting.end()) continue;
-      keep_shortest(delays, it->second.region_id,
-                    std::chrono::duration_cast<microseconds>(now - it->second.at));
-      waiting.erase(it);
+    for (std::size_t i = 0; i < sockets.size(); ++i) {
+      while (ready[i]) {
+        const auto datagram = sockets[i]->receive();
+        if (!datagram) break;
+        StunTransactionId id{};
+        if (!parse_stun_response(datagram->payload, id)) continue;
+        const auto it = waiting.find(id);
+        if (it == waiting.end()) continue;
+        keep_shortest(delays, it->second.region_id,
+                      std::chrono::duration_cast<microseconds>(now - it->second.at));
+        waiting.erase(it);
+      }
     }
   }
 }
