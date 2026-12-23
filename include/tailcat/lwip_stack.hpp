@@ -31,6 +31,7 @@ class LwipTcpStream {
   // own only if the stack accepts all destinations.
   const Ip6Address& local_address() const noexcept;
   std::uint16_t local_port() const noexcept;
+  const Ip6Address& remote_address() const noexcept;
 
   // Queue up to the currently available TCP send-buffer capacity. Returns the
   // number accepted by lwIP; callers can retry the remainder after poll().
@@ -78,6 +79,8 @@ class LwipStack {
   // as an exit node must. The sender of one that nothing listens for is told so,
   // where it would otherwise wait for an answer.
   void accept_all_destinations() noexcept;
+  // Told about each attempt to connect to an address and port without a listener.
+  void on_refused(std::function<void(const Ip6Address&, std::uint16_t)> told);
 
   // Listens on the stack's own address.
   std::shared_ptr<LwipTcpListener> listen(std::uint16_t port);

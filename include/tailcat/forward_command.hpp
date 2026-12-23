@@ -3,11 +3,14 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tailcat {
 
-int run_forward_command(const std::vector<std::string>& args, bool verbose);
-int run_browse_command(const std::vector<std::string>& args, bool verbose);
+int run_forward_command(const std::vector<std::string>& args, bool verbose,
+                        std::string_view key_name = {});
+int run_browse_command(const std::vector<std::string>& args, bool verbose,
+                       std::string_view key_name = {});
 
 }  // namespace tailcat

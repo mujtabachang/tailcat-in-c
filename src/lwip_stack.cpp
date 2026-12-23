@@ -65,6 +65,7 @@ struct LwipTcpStream::Impl {
   tcp_pcb* pcb = nullptr;
   Ip6Address local_address{};
   std::uint16_t local_port = 0;
+  Ip6Address remote_address{};
   bool is_connected = false;
   bool is_eof = false;
   bool is_failed = false;
@@ -199,6 +200,7 @@ err_t listener_accept(void* arg, tcp_pcb* new_pcb, err_t err) {
   stream->pcb = new_pcb;
   stream->local_address = from_lwip(*ip_2_ip6(&new_pcb->local_ip));
   stream->local_port = new_pcb->local_port;
+  stream->remote_address = from_lwip(*ip_2_ip6(&new_pcb->remote_ip));
   stream->is_connected = true;
   configure_stream(stream);
   listener->accepted.push_back(std::move(stream));
@@ -213,6 +215,7 @@ struct LwipStack::Impl {
   netif interface{};
   bool added = false;
   bool all_destinations = false;
+  std::function<void(const Ip6Address&, std::uint16_t)> refused;
   std::weak_ptr<LwipTcpListener::Impl> many_ports;
 
   Impl(Ip6Address address, SendIp sender)
@@ -241,6 +244,22 @@ struct LwipStack::Impl {
     }
     listener->pcb->local_port =
         !taken && listener->accepts(destination, port) ? port : static_cast<u16_t>(~port);
+  }
+
+  // Call this once the listener for many ports has its port.
+  void report_refused(std::span<const std::uint8_t> packet, const Ip6Address& destination) const {
+    constexpr std::size_t kFlags = kIpHeader + 13U;
+    if (!refused || packet.size() <= kFlags || packet[6] != kTcp) return;
+    if ((packet[kFlags] & (TCP_SYN | TCP_ACK)) != TCP_SYN) return;
+    if (destination != local && !all_destinations) return;
+    const auto port =
+        static_cast<u16_t>((packet[kIpHeader + 2U] << 8U) | packet[kIpHeader + 3U]);
+    const auto listener = many_ports.lock();
+    for (const auto* it = tcp_listen_pcbs.pcbs; it != nullptr; it = it->next) {
+      const bool any_address = listener && it == listener->pcb;
+      if (it->local_port == port && (any_address || destination == local)) return;
+    }
+    refused(destination, port);
   }
 
   // lwIP drops packets for addresses that its interface does not have. Written
@@ -290,6 +309,7 @@ const std::string& LwipTcpStream::error() const noexcept { return impl_->error_m
 std::size_t LwipTcpStream::buffered() const noexcept { return impl_->received.size(); }
 const Ip6Address& LwipTcpStream::local_address() const noexcept { return impl_->local_address; }
 std::uint16_t LwipTcpStream::local_port() const noexcept { return impl_->local_port; }
+const Ip6Address& LwipTcpStream::remote_address() const noexcept { return impl_->remote_address; }
 
 std::size_t LwipTcpStream::write(std::span<const std::uint8_t> data) {
   if (impl_->pcb == nullptr || !impl_->is_connected || impl_->write_closed) return 0U;
@@ -392,6 +412,10 @@ const Ip6Address& LwipStack::local_address() const noexcept { return impl_->loca
 
 void LwipStack::accept_all_destinations() noexcept { impl_->all_destinations = true; }
 
+void LwipStack::on_refused(std::function<void(const Ip6Address&, std::uint16_t)> told) {
+  impl_->refused = std::move(told);
+}
+
 std::shared_ptr<LwipTcpListener> LwipStack::listen(std::uint16_t port) {
   auto listener = std::make_shared<LwipTcpListener::Impl>();
   auto* pcb = tcp_new_ip_type(IPADDR_TYPE_V6);
@@ -452,6 +476,7 @@ std::shared_ptr<LwipTcpStream> LwipStack::connect(const Ip6Address& remote,
   }
   stream->local_address = impl_->local;
   stream->local_port = stream->pcb->local_port;
+  stream->remote_address = remote;
   return std::shared_ptr<LwipTcpStream>(new LwipTcpStream(std::move(stream)));
 }
 
@@ -471,6 +496,7 @@ void LwipStack::input_ip(std::span<const std::uint8_t> packet) {
   Ip6Address destination{};
   std::copy_n(packet.begin() + 24, destination.size(), destination.begin());
   impl_->choose_listening_port(packet, destination);
+  impl_->report_refused(packet, destination);
   impl_->choose_other_address(packet, destination);
   // ip6_input consumes p regardless of whether the packet is accepted.
   (void)ip6_input(p, &impl_->interface);

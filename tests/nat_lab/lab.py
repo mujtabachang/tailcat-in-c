@@ -19,6 +19,7 @@ network namespaces. Nothing reaches the real network.
              ports for good if a packet arrives unrequested, as macOS does
   exit       like nat, and the server is an exit node: the client uses it to reach a
              third computer in the network of the server
+  options    like nat, with the options of ping, serve, genkey and forward
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
@@ -46,6 +47,9 @@ FIREWALLED=s cpp go firewall
 cpp cpp exit
 cpp go exit
 go cpp exit
+cpp cpp options
+cpp go options
+go cpp options
 """
 
 
@@ -100,6 +104,76 @@ def start(name, log, *args):
                                   TAILCAT_DERPMAP_URL=f'http://{RELAY}:3340/derpmap.json'))
     procs.append(p)
     return p
+
+
+def run(name, *args, data='', seconds=30, relay_list=True):
+    """Runs a program to its end."""
+    env = dict(os.environ, HOME=f'{W}/{name}', XDG_CONFIG_HOME=f'{W}/{name}', TS_DEBUG_USE_DERP_HTTP='true',
+               TAILCAT_DERPMAP_URL=f'http://{RELAY}:3340/derpmap.json' if relay_list else 'http://127.0.0.1:1/')
+    try:
+        return subprocess.run(['ip', 'netns', 'exec', name, *args], input=data, env=env, capture_output=True, text=True,
+                              timeout=seconds)
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(args, 'timeout', str(e.stdout), str(e.stderr))
+
+
+def try_options():
+    """Both programs also use a key and an address that the other one made."""
+    bad = []
+
+    def check(what, ok, shown=''):
+        if not ok:
+            bad.append(f'{what}: {shown}')
+        checks.append(what)
+    checks = []
+    client_key, server_key = f'{W}/client.json', f'{W}/server.json'
+    public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
+    check('genkey --client', re.fullmatch('nodekey:[0-9a-f]{64}', public), public)
+    r = run(S, BIN[cli], 'genkey', '--embed-derp-map', f'--key={server_key}')
+    made = r.stdout.strip()
+    check('genkey --embed-derp-map', made.startswith('tc'), r)
+    start(S, 'server', BIN[srv], f'--key={server_key}', '--json', 'serve', '--log', '--qr', f'--allow={public}', '9000')
+    address = find('server', r'"listenAddr": ?"(tc[\w-]+)"')
+    check('serve --qr', re.search('██|##', read('server')))
+
+    me = f'--key={client_key}'
+    for name, a in (('the address of the server', address), ('the address of genkey', made)):
+        r = run(C, BIN[cli], me, a, '9000', data='ehi', relay_list=False)
+        check(f'{name} without a relay list', r.stdout == 'hi', r)
+    line = re.compile(r'pong in [\d.]+(ms|µs) via (DERP\(\w+\)|203\.0\.113\.11:\d+)')
+    r = run(C, BIN[cli], me, 'ping', address)
+    check('ping', line.fullmatch(r.stdout.strip()), r)
+    r = run(C, BIN[cli], me, 'ping', '--until-direct', '--timeout=20s', address)
+    lines = r.stdout.split('\n')[:-1]
+    check('ping --until-direct', r.returncode == 0 and all(map(line.fullmatch, lines)) and '203.0' in lines[-1], r)
+    r = run(C, BIN[cli], '--key=new', 'ping', '--timeout=2s', address)
+    check('ping of a stranger', r.returncode == 1 and not r.stdout, r)
+    r = run(C, BIN[cli], me, address, '9', data='x')
+    check('a closed port', r.returncode == 1, r)
+    start(C, 'client', BIN[cli], me, 'forward', address, '9001:9000')
+    r = run(C, 'python3', '-c', USER, 'echo', '1')
+    check('forward --key', r.returncode == 0, r)
+    log = read('server')
+    for what, rx in (('an allowed client', rf'\[peer\] allowed key={public}'),
+                     ('a refused client', r'\[peer\] refused key=nodekey:\w+ reason=not-in-allow'),
+                     ('the start', rf'\[conn\] open peer={public} proto=tcp port=9000 service=forward via=(derp:|direct:203\.)'),
+                     ('the end', rf'\[conn\] close peer={public} proto=tcp port=9000 service=forward duration=[\d.]+m?s'),
+                     # The Go program writes this only for ports of the exit node.
+                     *([('a refused port', r'\[conn\] refused proto=tcp port=9\b')] if srv == 'cpp' else [])):
+        check(f'log of {what}', re.search(rf'^\d{{4}}/\d\d/\d\d \d\d:\d\d:\d\d {rx}', log, re.M), log[-900:])
+
+    # A server without arguments takes one connection to any port.
+    pipe = start(S, 'pipe', BIN[srv], '--key=new', *(['serve', '--full-address'] if srv == 'cpp' else []))
+    address = find('pipe', r'(tc[\w-]{40,})')
+    r = run(C, BIN[cli], '--key=new', address, '1234', data='to the pipe')
+    check('pipe', r.returncode == 0, r)
+    try:
+        pipe.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+    check('end of the pipe', pipe.returncode == 0 and 'to the pipe' in read('pipe'), read('pipe')[-300:])
+    print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
+    return not bad
 
 
 def read(log):
@@ -336,6 +410,8 @@ try:
     else:
         start(S, 'service', 'python3', '-c', SERVICE)
     time.sleep(.5)
+    if scenario == 'options':
+        sys.exit(not try_options())
     start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
     address = find('server', r'(tc[\w-]{40,})')
     if scenario == 'exit':

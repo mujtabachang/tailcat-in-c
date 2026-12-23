@@ -285,7 +285,14 @@ void test_listening_on_many_ports() {
   tunnel.run_until([&] { return own->accept() != nullptr; }, "accept at the listener of the port");
   require(many->accept() == nullptr, "the port's own listener comes first");
 
+  std::vector<std::uint16_t> refused;
+  tunnel.stack.on_refused([&](const tailcat::Ip6Address& address, std::uint16_t port) {
+    require(address == kAddress, "wrong address of a refused connection");
+    refused.push_back(port);
+  });
   require(tunnel.refused(999U) && tunnel.refused(1U), "ports outside the filter");
+  require(!tunnel.refused(22U) && !tunnel.refused(1000U), "ports with a listener");
+  require(refused == std::vector<std::uint16_t>{999U, 1U}, "wrong report of refused connections");
   bool second = true;
   try {
     (void)tunnel.stack.listen_where([](const auto&, std::uint16_t) { return true; });

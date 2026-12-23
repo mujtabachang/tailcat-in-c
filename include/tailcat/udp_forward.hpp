@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,8 +35,12 @@ struct UdpForwardMapping {
 // The Tailcat data plane must outlive this object.
 class ServedUdpPorts {
  public:
+  // Called for each new flow with the client and the served port. What it returns
+  // is kept until the flow ends.
+  using OnOpen = std::function<std::shared_ptr<void>(const Ip6Address&, std::uint16_t)>;
+
   explicit ServedUdpPorts(std::map<std::uint16_t, HostTarget> targets,
-                          UdpFlowLimits limits = {});
+                          UdpFlowLimits limits = {}, OnOpen on_open = {});
   ~ServedUdpPorts();
   ServedUdpPorts(const ServedUdpPorts&) = delete;
   ServedUdpPorts& operator=(const ServedUdpPorts&) = delete;

@@ -20,8 +20,8 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
 | Upstream Go interoperability | ✅ | Live Go client→C++ server and C++ client→Go server tests against a pinned upstream revision |
 | Pipe/listen/connect | ✅ | Binary-safe stdin/stdout transport |
-| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec`, `perf` and several options remain |
-| `ping`, `parse`, `resolve` | ✅ | Native implementations |
+| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec` and `perf` services and its experimental `--hybrid` option remain |
+| `ping`, `parse`, `resolve` | ✅ | Native implementations; `ping --until-direct` waits for a direct path |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
 | SOCKS5 | 🟡 | TCP CONNECT and UDP ASSOCIATE to a fixed Tailcat server and, if it is an exit node, to other hosts; other `tc...` addresses remain |
@@ -142,6 +142,17 @@ tailcat serve 53:192.168.1.1:53/udp  # a numeric address or localhost for UDP
 
 Clients can use everything you serve here, so `all` includes databases and admin pages that listen only on this computer. Restrict the clients with `--allow` where that matters.
 
+`serve` and `recv` also take these options:
+
+```sh
+tailcat serve --log 8080             # log each client and connection to standard error
+tailcat serve --qr 8080              # also show the address as a QR code
+tailcat serve --full-address 8080    # a longer address that names the relay itself
+tailcat --json serve 8080            # {"listenAddr":"tc..."} on standard output
+```
+
+`--log` names clients by their public key, in the form that `--allow` takes. Clients of a `--full-address` server need no list of relays, so they connect a little faster.
+
 Connect or forward locally:
 
 ```sh
@@ -164,7 +175,27 @@ Open a remote HTTP service:
 
 ```sh
 tailcat browse tc...
+tailcat forward --open-browser tc... 0:8080
 ```
+
+See how a server can be reached, or wait until there is a direct path to it:
+
+```sh
+tailcat ping tc...
+tailcat ping --until-direct --timeout=30s tc...
+```
+
+## Keys
+
+Without a saved key, a server gets a new address each time it starts. `genkey` saves one. The name `default` is used by servers and `client-default` by clients, unless `--key` says otherwise:
+
+```sh
+tailcat genkey --key=default
+tailcat genkey --client --key=client-default   # prints the public key for --allow
+tailcat --key=work serve --allow=nodekey:... 8080
+```
+
+The address names one relay: the nearest, or the one of `--region`. `--region=list` shows all, and `--region=relay.example.com` uses a relay of your own. With `--embed-derp-map`, the address also contains the host names of the relay.
 
 ## Exit node
 
@@ -243,7 +274,7 @@ A new server measures the delay to each relay and uses the nearest one. `genkey`
 
 Connections start through the relay. Both sides then tell each other their addresses and try to connect directly over UDP, also through NATs. If that works, traffic goes straight to the other side, usually within seconds; if it stops working, traffic returns to the relay. WireGuard encrypts everything end to end either way, so a relay only sees ciphertext. `--verbose` shows when the path changes.
 
-Some NATs prevent a direct path, mainly those that use a different port for each destination, and so do firewalls that block UDP. Then all traffic uses the relay. Set `TS_DEBUG_NEVER_DIRECT_UDP=true` to always use the relay, for example because the other side should not learn your IP address. To use relays of your own, set `TAILCAT_DERPMAP_URL` to the URL of their DERP map.
+Some NATs prevent a direct path, mainly those that use a different port for each destination, and so do firewalls that block UDP. Then all traffic uses the relay. Set `TS_DEBUG_NEVER_DIRECT_UDP=true` to always use the relay, for example because the other side should not learn your IP address. To use relays of your own, give the URL of their DERP map with `--derpmap-url` or in `TAILCAT_DERPMAP_URL`.
 
 The `.github/workflows/interop.yml` gate builds a pinned upstream Go Tailcat reference and verifies both cross-language directions on separate GitHub runners. `.github/workflows/ssh-interop.yml` separately exercises the embedded C++ SSH server, including remote exec, file copies and listings, SSH public-key authentication, and a Unix PTY session. `.github/workflows/nat-lab.yml` tests direct connections, also with upstream, on simulated networks with NATs and firewalls.
 

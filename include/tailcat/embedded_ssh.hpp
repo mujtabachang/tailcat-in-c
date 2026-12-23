@@ -5,6 +5,7 @@
 #include "tailcat/data_plane.hpp"
 #include "tailcat/sftp_server.hpp"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,9 @@ struct EmbeddedSshOptions {
   std::optional<FileService> files;
 
   bool verbose = false;
+
+  // Called for each connection. What it returns is kept until the connection ends.
+  std::function<std::shared_ptr<void>(const LwipTcpStream&)> on_open;
 };
 
 // Terminates SSH directly on Tailcat TCP port 22. Unlike ordinary served TCP

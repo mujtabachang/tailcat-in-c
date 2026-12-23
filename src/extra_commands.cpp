@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,34 +49,36 @@ std::string lower_ascii(std::string value) {
   return value;
 }
 
-std::int64_t resolve_region_argument(std::string_view value, const DerpMap& map) {
-  if (value.empty() || value == "auto") {
-    return nearest_derp_region(map, measure_relays(map)).region_id;
-  }
-  bool numeric = true;
-  for (const char c : value) {
-    if (!std::isdigit(static_cast<unsigned char>(c))) {
-      numeric = false;
-      break;
-    }
-  }
-  if (numeric) {
-    const auto id = std::stoll(std::string(value));
-    (void)region_by_id(map, id);
-    return id;
+DerpRegion resolve_region_argument(std::string_view value, const DerpMap& map) {
+  if (value.empty() || value == "auto") return nearest_derp_region(map, measure_relays(map));
+  if (value.find_first_not_of("0123456789") == std::string_view::npos) {
+    return region_by_id(map, std::stoll(std::string(value)));
   }
   const auto wanted = lower_ascii(std::string(value));
   for (const auto& region : map.regions) {
-    if (lower_ascii(region.region_code) == wanted ||
-        lower_ascii(region.region_name) == wanted) {
-      return region.region_id;
-    }
+    if (lower_ascii(region.region_code) == wanted) return region;
   }
-  throw std::invalid_argument("unknown DERP region: " + std::string(value));
+  for (const auto& region : map.regions) {
+    if (lower_ascii(region.region_name).find(wanted) != std::string::npos) return region;
+  }
+  throw std::invalid_argument("unknown DERP region: " + std::string(value) +
+                              " (genkey --region=list shows all)");
 }
 
-int run_genkey(const std::vector<std::string>& args) {
-  std::string key_name;
+// "relay.example.com,relay2.example.com"
+DerpRegion region_of_hosts(const std::string& hosts) {
+  DerpRegion out;
+  std::istringstream in(hosts);
+  for (std::string host; std::getline(in, host, ',');) {
+    if (host.empty()) throw std::invalid_argument("--region contains an empty host name");
+    DerpNode node;
+    node.host_name = std::move(host);
+    out.nodes.push_back(std::move(node));
+  }
+  return out;
+}
+
+int run_genkey(const std::vector<std::string>& args, std::string key_name) {
   std::string region_arg;
   bool use_psk = true;
   bool psk_was_set = false;
@@ -87,12 +91,7 @@ int run_genkey(const std::vector<std::string>& args) {
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     const auto& arg = args[i];
-    if (arg == "--key") {
-      if (++i >= args.size()) throw std::invalid_argument("--key requires a path or name");
-      key_name = args[i];
-    } else if (arg.rfind("--key=", 0) == 0) {
-      key_name = arg.substr(6U);
-    } else if (arg == "--region") {
+    if (arg == "--region") {
       if (++i >= args.size()) throw std::invalid_argument("--region requires a value");
       region_arg = args[i];
     } else if (arg.rfind("--region=", 0) == 0) {
@@ -142,6 +141,22 @@ int run_genkey(const std::vector<std::string>& args) {
     return 0;
   }
 
+  if (region_arg == "list") {
+    for (const auto& region : fetch_derp_map().regions) {
+      std::cout << std::setw(5) << region.region_id << ' ' << region.region_code << ' '
+                << region.region_name << '\n';
+    }
+    return 0;
+  }
+  if (fixed_region && !region_arg.empty()) {
+    throw std::invalid_argument("--fixed-region and --region cannot be combined");
+  }
+  const bool own_relays = region_arg.find('.') != std::string::npos;
+  if (own_relays && embed_derp_map) {
+    throw std::invalid_argument(
+        "--embed-derp-map is not needed with host names in --region: the address contains them");
+  }
+
   if (key_name.empty() || key_name == "new") {
     throw std::invalid_argument("genkey requires --key=<name-or-path>");
   }
@@ -167,18 +182,28 @@ int run_genkey(const std::vector<std::string>& args) {
     return 0;
   }
 
-  const auto map = fetch_derp_map();
-  const auto selected_region_id = resolve_region_argument(region_arg, map);
   // Always save the region, because the address printed below names it.
-  const auto saved = new_saved_tailcat_key(use_psk, selected_region_id);
+  auto saved = new_saved_tailcat_key(use_psk);
+  if (own_relays) {
+    saved.regions.push_back(region_of_hosts(region_arg));
+  } else {
+    auto region = resolve_region_argument(region_arg, fetch_derp_map());
+    if (embed_derp_map) {
+      if (region.nodes.size() > 2U) region.nodes.resize(2U);
+      for (auto& node : region.nodes) node.ipv6.clear();  // To keep the address short.
+      saved.regions.push_back(std::move(region));
+    } else {
+      saved.region_id = region.region_id;
+    }
+  }
   save_tailcat_key(key_name, saved);
 
   ConnInfo info;
   info.server_public = saved.identity.public_key;
   info.server_disco_public = derive_disco_key(saved.identity.private_key).public_key;
   info.preshared_key = saved.preshared_key;
-  info.region_id = selected_region_id;
-  if (embed_derp_map) info.regions.push_back(region_by_id(map, selected_region_id));
+  info.region_id = saved.region_id;
+  info.regions = saved.regions;
 
   std::cerr << "# wrote file to " << path << '\n';
   std::cout << encode_tailcat_addr(info) << '\n';
@@ -208,10 +233,10 @@ std::optional<int> run_extra_command(std::string_view command,
                                      std::string_view key_name) {
   if (command == "cp") return run_scp_command(args, verbose, key_name);
   if (command == "ls") return run_ls_command(args, verbose, key_name);
-  if (command == "browse") return run_browse_command(args, verbose);
+  if (command == "browse") return run_browse_command(args, verbose, key_name);
   if (command == "resolve") return run_resolve(args);
   if (command == "socks") return run_socks_command(args, verbose, key_name);
-  if (command == "genkey") return run_genkey(args);
+  if (command == "genkey") return run_genkey(args, std::string(key_name));
   if (command == "printpub") {
     if (!args.empty()) throw std::invalid_argument("printpub takes no positional arguments");
     return run_printpub(key_name);

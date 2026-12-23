@@ -12,7 +12,10 @@ struct CommandLine {
   bool show_help = false;
   bool show_version = false;
   bool verbose = false;
+  bool json = false;
   std::string key_path;
+  std::string derp_map_url;
+  std::string serve_list;
   std::string command;
   std::vector<std::string> args;
 };

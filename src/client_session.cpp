@@ -20,6 +20,11 @@ NodeKeyPair runtime_identity(const std::string& key_name) {
 }
 
 DerpRegion resolve_region(const ConnInfo& info) {
+  if (!info.regions.empty() && info.regions.front().region_id == 0) {
+    auto region = info.regions.front();
+    region.region_id = 1;  // As upstream. Relays of one's own have no number.
+    return region;
+  }
   if (!info.regions.empty()) {
     if (info.region_id != 0) {
       for (const auto& region : info.regions) {

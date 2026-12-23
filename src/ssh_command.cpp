@@ -125,6 +125,7 @@ std::string windows_arg_quote(std::string_view value) {
 
 struct ParsedSshArgs {
   std::string port = "22";
+  std::string identity_file;
   std::string destination;
   std::vector<std::string> ssh_tail;
 };
@@ -154,6 +155,15 @@ ParsedSshArgs parse_ssh_args(const std::vector<std::string>& args) {
       out.port = arg.substr(7U);
       continue;
     }
+    if (options && arg == "-i") {
+      if (++i >= args.size()) throw std::invalid_argument("-i requires a file");
+      out.identity_file = args[i];
+      continue;
+    }
+    if (options && arg.rfind("-i", 0) == 0) {
+      out.identity_file = arg.substr(2U);
+      continue;
+    }
     if (options && arg == "--skip-dns-safety-check") {
       continue;
     }
@@ -167,6 +177,11 @@ ParsedSshArgs parse_ssh_args(const std::vector<std::string>& args) {
   out.port = parse_ssh_port(out.port);
   out.ssh_tail.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
   return out;
+}
+
+// Offers this key only, and not also those of ssh-agent.
+void add_identity(std::vector<std::string>& args, const std::string& file) {
+  if (!file.empty()) args.insert(args.end(), {"-i", file, "-o", "IdentitiesOnly yes"});
 }
 
 int exec_program(std::string_view program, const std::vector<std::string>& args) {
@@ -336,6 +351,7 @@ int run_ssh_command(const std::vector<std::string>& args, bool verbose,
   std::vector<std::string> ssh_args = {"ssh"};
   const auto options = ssh_transport_options(proxy);
   ssh_args.insert(ssh_args.end(), options.begin(), options.end());
+  add_identity(ssh_args, parsed.identity_file);
   ssh_args.push_back("--");
   ssh_args.push_back(destination);
   ssh_args.insert(ssh_args.end(), parsed.ssh_tail.begin(), parsed.ssh_tail.end());
@@ -349,6 +365,7 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
   }
 
   std::string port = "22";
+  std::string identity_file;
   std::optional<RemoteSpec> remote;
   std::vector<std::string> operands;
   operands.reserve(args.size());
@@ -362,6 +379,11 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
     }
     if (arg.rfind("-P", 0) == 0 && arg.size() > 2U) {
       port = parse_ssh_port(arg.substr(2U));
+      continue;
+    }
+    if (arg == "-i") {
+      if (++i >= args.size()) throw std::invalid_argument("-i requires a file");
+      identity_file = args[i];
       continue;
     }
 
@@ -393,6 +415,7 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
   if (scp_supports_sftp_flag()) scp_args.emplace_back("-s");
   const auto options = ssh_transport_options(proxy);
   scp_args.insert(scp_args.end(), options.begin(), options.end());
+  add_identity(scp_args, identity_file);
   scp_args.insert(scp_args.end(), operands.begin(), operands.end());
   return exec_program("scp", scp_args);
 }

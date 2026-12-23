@@ -3,6 +3,8 @@
 
 #include "tailcat/saved_key.hpp"
 
+#include "tailcat/derp_map.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -197,6 +199,15 @@ SavedTailcatKey load_saved_tailcat_key(const std::string& path_or_name) {
   if (public_value.contains("RegionID")) {
     out.region_id = public_value.at("RegionID").get<std::int64_t>();
   }
+  if (const auto regions = public_value.find("Region");
+      regions != public_value.end() && regions->is_array()) {
+    for (const auto& region : *regions) {
+      if (region.is_object()) out.regions.push_back(parse_derp_region_json(region.dump()));
+    }
+    if (!out.regions.empty() && out.regions.front().nodes.empty()) {
+      throw std::runtime_error("the relay region in the Tailcat key file has no relays: " + path);
+    }
+  }
   return out;
 }
 
@@ -211,6 +222,9 @@ void save_tailcat_key(const std::string& path_or_name, const SavedTailcatKey& ke
     public_value["PresharedKey"] = hex_key("psk:", *key.preshared_key);
   }
   if (key.region_id != 0) public_value["RegionID"] = key.region_id;
+  for (const auto& region : key.regions) {
+    public_value["Region"].push_back(json::parse(derp_region_json(region)));
+  }
 
   const json value = {
       {"Private", hex_key("privkey:", key.identity.private_key)},

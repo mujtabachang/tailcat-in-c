@@ -35,16 +35,32 @@ TailcatClientDataPlane::TailcatClientDataPlane(DerpTransport& transport,
 
 TailcatClientDataPlane::~TailcatClientDataPlane() = default;
 
-void TailcatClientDataPlane::connect(std::chrono::milliseconds timeout) {
+std::chrono::milliseconds TailcatClientDataPlane::connect(std::chrono::milliseconds timeout) {
   if (timeout.count() <= 0) {
     throw std::invalid_argument("Tailcat client connect timeout must be positive");
   }
   transport_.add_peer(server_info_.server_public,
                       server_info_.server_disco_public.value_or(Key32{}));
   const auto disco = derive_disco_key(identity_.private_key);
-  (void)rendezvous_client(transport_, identity_, disco.public_key,
-                          server_info_.server_public, timeout);
+  const auto delay = rendezvous_client(transport_, identity_, disco.public_key,
+                                       server_info_.server_public, timeout);
   wireguard_.connect(timeout);
+  return delay;
+}
+
+void TailcatClientDataPlane::nudge() {
+  constexpr std::uint8_t kTsmp = 99U;
+  constexpr std::size_t kIpHeader = 40U;
+  constexpr std::size_t kPing = 9U;  // The type and eight bytes to send back.
+  std::vector<std::uint8_t> packet(kIpHeader + kPing, 0U);
+  packet[0] = 0x60U;
+  packet[5] = kPing;
+  packet[6] = kTsmp;
+  packet[7] = 64U;
+  std::copy(local_address().begin(), local_address().end(), packet.begin() + 8);
+  std::copy(server_address_.begin(), server_address_.end(), packet.begin() + 24);
+  packet[kIpHeader] = 'p';
+  wireguard_.send_ip_packet(packet);
 }
 
 std::shared_ptr<LwipTcpStream> TailcatClientDataPlane::dial(std::uint16_t port) {
@@ -297,6 +313,21 @@ bool TailcatServerDataPlane::pump_for(std::chrono::milliseconds timeout) {
   const bool handled = impl_->handle_frame(std::move(*frame));
   impl_->poll();
   return handled;
+}
+
+void TailcatServerDataPlane::on_refused(
+    std::function<void(const Ip6Address&, std::uint16_t)> told) {
+  impl_->stack.on_refused(std::move(told));
+}
+
+std::optional<Key32> TailcatServerDataPlane::peer_at(const Ip6Address& address) const {
+  const auto it = impl_->peers_by_ip.find(address);
+  if (it == impl_->peers_by_ip.end()) return std::nullopt;
+  return it->second->node_public;
+}
+
+bool TailcatServerDataPlane::has_connection_to(const Ip6Address& address) const noexcept {
+  return impl_->stack.has_connection_to(address);
 }
 
 std::size_t TailcatServerDataPlane::peer_count() const noexcept {

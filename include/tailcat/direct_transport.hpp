@@ -66,6 +66,16 @@ class DirectTransport final : public DerpTransport {
   void add_peer(const Key32& node, const Key32& disco) override;
   void remove_peer(const Key32& node) override;
 
+  // Measures the way to a peer as upstream's ping command does: over the direct path
+  // if there is one, or else through the relay and to all addresses of the peer.
+  void start_ping(const Key32& node);
+  struct PingAnswer {
+    std::optional<HostUdpEndpoint> endpoint;  // None: through the relay.
+    std::chrono::microseconds delay{};
+  };
+  // The first answer since start_ping(), once.
+  std::optional<PingAnswer> take_ping_answer();
+
   // The direct path to a peer that currently works, if there is one.
   std::optional<DirectPath> path_to(const Key32& node) const;
 

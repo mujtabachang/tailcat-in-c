@@ -474,6 +474,46 @@ void test_disabled() {
   require(a.received.size() == 100U && b.received.size() == 101U, "the relay lost packets");
 }
 
+void test_ping() {
+  Relay relay;
+  Peer a;
+  Peer b;
+  a.open(relay);
+  b.open(relay);
+  a.transport->start_ping(b.identity.public_key);
+  require(!a.transport->take_ping_answer(), "an answer from a peer that is not known");
+  a.transport->add_peer(b.identity.public_key, b.disco);
+  b.transport->add_peer(a.identity.public_key, a.disco);
+
+  std::optional<DirectTransport::PingAnswer> answer;
+  const auto measure = [&] {
+    answer.reset();
+    a.transport->start_ping(b.identity.public_key);
+    pump_until(a, b, [&] { return (answer = a.transport->take_ping_answer()).has_value(); },
+               "answer to a ping");
+    require(!a.transport->take_ping_answer(), "a ping has one answer");
+  };
+  measure();
+  require(!answer->endpoint, "the first answer must come through the relay");
+  // Asking is enough to find a direct path.
+  pump_until(a, b, [&] { return a.direct(b); }, "direct path after a ping");
+  const auto forwarded = relay.forwarded;
+  measure();
+  require(answer->endpoint == a.transport->path_to(b.identity.public_key)->endpoint &&
+              answer->delay < 5s,
+          "the second answer must come over the direct path");
+  require(relay.forwarded == forwarded, "used the relay in spite of a direct path");
+
+  Peer c;
+  c.open(relay, false);
+  c.transport->add_peer(b.identity.public_key, b.disco);
+  b.transport->add_peer(c.identity.public_key, c.disco);
+  c.transport->start_ping(b.identity.public_key);
+  pump_until(c, b, [&] { return (answer = c.transport->take_ping_answer()).has_value(); },
+             "answer without direct paths");
+  require(!answer->endpoint, "used a path that is turned off");
+}
+
 // A firewall can block the first pair of ports for good. Here they are simply
 // wrong until both sides had to change them.
 void test_changes_ports() {
@@ -669,6 +709,7 @@ int main() try {
       {"learns the disco key", test_learns_disco_key},
       {"strangers", test_strangers},
       {"disabled", test_disabled},
+      {"ping", test_ping},
       {"changes ports", test_changes_ports},
       {"limits calls", test_limits_calls},
       {"keeps addresses apart", test_keeps_addresses_apart},

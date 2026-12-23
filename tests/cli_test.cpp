@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <string>
+#include <vector>
 
 int main() {
   char a0[] = "tailcat";
@@ -42,6 +43,30 @@ int main() {
   assert(!remote.show_help);
   assert(remote.command == "ssh");
   assert(remote.args.size() == 2U && remote.args[1] == "--help");
+
+  const auto parse = [](std::vector<std::string> words) {
+    words.insert(words.begin(), "tailcat");
+    std::vector<char*> argv;
+    for (auto& word : words) argv.push_back(word.data());
+    return tailcat::parse_command_line(static_cast<int>(argv.size()), argv.data());
+  };
+  using Args = std::vector<std::string>;
+  // Options of tailcat itself can also follow the command.
+  auto after = parse({"serve", "--json", "--allow", "none", "--key", "a", "--derpmap-url=u",
+                      "80", "--verbose"});
+  assert(after.command == "serve" && after.json && after.verbose);
+  assert(after.key_path == "a" && after.derp_map_url == "u");
+  assert(after.args == (Args{"--allow", "none", "80"}));
+  assert(parse({"--serve=80,443"}).serve_list == "80,443");
+  assert(parse({"ping", "--help"}).show_help);
+  // But not where they are meant for another program.
+  after = parse({"ssh", "-p", "2222", "--key=b", "-i", "file", "tcabc", "ls", "--verbose"});
+  assert(after.key_path == "b" && !after.verbose);
+  assert(after.args == (Args{"-p", "2222", "-i", "file", "tcabc", "ls", "--verbose"}));
+  after = parse({"serve", "80", "--", "server", "--json", "--key=c"});
+  assert(!after.json && after.key_path.empty());
+  assert(after.args == (Args{"80", "--", "server", "--json", "--key=c"}));
+  assert(parse({}).command.empty() && parse({}).args.empty());
 
   assert(tailcat::usage().find("native C++20") != std::string::npos);
   assert(tailcat::usage().find("--key=PATH") != std::string::npos);
