@@ -156,7 +156,7 @@ jobs:
                 -H "Accept: application/vnd.github+json" \
                 -H "X-GitHub-Api-Version: 2022-11-28" \
                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
-                -o cpp-cpp-address.zip
+                -o cpp-cpp-address.zip || { sleep 1; continue; }
               unzip -qo cpp-cpp-address.zip -d cpp-cpp-address-artifact
               test -s cpp-cpp-address-artifact/cpp-cpp-address.txt
               addr=$(cat cpp-cpp-address-artifact/cpp-cpp-address.txt)
@@ -325,7 +325,7 @@ jobs:
                 -H "Accept: application/vnd.github+json" \
                 -H "X-GitHub-Api-Version: 2022-11-28" \
                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
-                -o cpp-go-address.zip
+                -o cpp-go-address.zip || { sleep 1; continue; }
               unzip -qo cpp-go-address.zip -d cpp-go-address-artifact
               test -s cpp-go-address-artifact/cpp-go-address.txt
               addr=$(cat cpp-go-address-artifact/cpp-go-address.txt)
@@ -451,7 +451,7 @@ jobs:
                 -H "Accept: application/vnd.github+json" \
                 -H "X-GitHub-Api-Version: 2022-11-28" \
                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
-                -o go-cpp-address.zip
+                -o go-cpp-address.zip || { sleep 1; continue; }
               unzip -qo go-cpp-address.zip -d go-cpp-address-artifact
               test -s go-cpp-address-artifact/go-cpp-address.txt
               addr=$(cat go-cpp-address-artifact/go-cpp-address.txt)

@@ -128,7 +128,7 @@ jobs:
             artifact_id=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" | jq -r '.artifacts[] | select(.name == "ssh-live-address") | .id' | head -n1 || true)
             if [[ -n "$artifact_id" ]]; then
               mkdir -p ssh-address-artifact
-              curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" -o ssh-address.zip
+              curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" -o ssh-address.zip || { sleep 1; continue; }
               unzip -qo ssh-address.zip -d ssh-address-artifact
               test -s ssh-address-artifact/ssh-address.txt
               exit 0
@@ -280,7 +280,7 @@ jobs:
             artifact_id=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" | jq -r '.artifacts[] | select(.name == "auth-ssh-live-address") | .id' | head -n1 || true)
             if [[ -n "$artifact_id" ]]; then
               mkdir -p auth-address-artifact
-              curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" -o auth-address.zip
+              curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" -o auth-address.zip || { sleep 1; continue; }
               unzip -qo auth-address.zip -d auth-address-artifact
               test -s auth-address-artifact/auth-ssh-address.txt
               exit 0
