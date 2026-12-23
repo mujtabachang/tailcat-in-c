@@ -138,12 +138,12 @@ void test_packets() {
 }
 
 void test_nearest_wins() {
-  FakeStun far(120ms);
-  FakeStun near(10ms);
+  FakeStun distant(120ms);
+  FakeStun nearby(10ms);
   FakeStun silent(0ms, FakeStun::Mode::silent);
   FakeStun forged(0ms, FakeStun::Mode::wrong_id);
   tailcat::DerpMap map;
-  map.regions = {region(1, far.port()), region(2, silent.port()), region(3, near.port()),
+  map.regions = {region(1, distant.port()), region(2, silent.port()), region(3, nearby.port()),
                  region(4, forged.port())};
   const auto started = std::chrono::steady_clock::now();
   const auto delays = tailcat::measure_relays(map, {3000ms, 3000ms});
@@ -154,7 +154,7 @@ void test_nearest_wins() {
     require(relay.region_id == 1 || relay.region_id == 3, "counted a relay without a valid answer");
   }
   require(tailcat::nearest_derp_region(map, delays).region_id == 3, "chose another relay");
-  require(near.requests() == 3, "expected three requests");
+  require(nearby.requests() == 3, "expected three requests");
   require(took < 2500ms, "waited for relays that cannot be the nearest");
 }
 
