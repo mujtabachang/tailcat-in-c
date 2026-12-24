@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,8 +31,11 @@ void ignore_broken_pipes();
 #ifdef _WIN32
 // One line that the program splits into these arguments again.
 std::string windows_command_line(const std::vector<std::string>& argv);
-// The variables of this process and these, as CreateProcessA takes them.
-std::string windows_environment(const CommandEnvironment& extra);
+// From this encoding, a code page such as CP_UTF8.
+std::wstring windows_text(std::string_view text, unsigned int code_page);
+// The variables of this process and these, which are UTF-8, as CreateProcess takes them
+// with CREATE_UNICODE_ENVIRONMENT.
+std::wstring windows_environment(const CommandEnvironment& extra);
 #else
 // Call this between fork() and exec(), with standard input, output and error in place.
 // Closes all files from `first` on, because the command would otherwise keep the

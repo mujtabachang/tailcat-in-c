@@ -27,7 +27,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
 | SOCKS5 | ✅ | TCP CONNECT and UDP ASSOCIATE to one Tailcat server and, if it is an exit node, to other hosts, and to any number of servers by their `tc...` addresses; can run a single command with the proxy |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
-| Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, sessions limited to one command, SFTP, Unix PTY/window resize; Windows ConPTY remains |
+| Embedded SSH server | ✅ | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, sessions limited to one command, SFTP, terminals with window resize on Unix and Windows |
 | `cp` | ✅ | System `scp` over SFTP through Tailcat |
 | `files`, `recv`, `ls` | ✅ | Rooted SFTP service with read-only, read-write, and write-only drop-box modes; native SFTP listing |
 | Exit-node forwarding | ✅ | `serve exit-node` for TCP and UDP to IPv4 and IPv6 addresses, used through `socks`, `forward`, `ssh -p` and the pipe client; compatible with upstream both ways |
@@ -38,6 +38,8 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 ## SSH
 
 SSH is terminated inside Tailcat; a host `sshd` is not required.
+
+On Windows, sessions run PowerShell: the one that is set as `DefaultShell` for OpenSSH, or else the newest one. Terminals need Windows 10 1809 or later; sessions on older versions run without one.
 
 ### Public-key-authenticated server
 

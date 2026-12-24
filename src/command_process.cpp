@@ -4,7 +4,6 @@
 #include "tailcat/command_process.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -147,32 +146,37 @@ std::string windows_command_line(const std::vector<std::string>& argv) {
   return out;
 }
 
-std::string windows_environment(const CommandEnvironment& extra) {
-  std::string out;
-  const auto same_name = [](std::string_view entry, const std::string& name) {
-    return entry.size() > name.size() && entry[name.size()] == '=' &&
-           std::equal(name.begin(), name.end(), entry.begin(), [](char a, char b) {
-             return std::tolower(static_cast<unsigned char>(a)) ==
-                    std::tolower(static_cast<unsigned char>(b));
-           });
+std::wstring windows_text(std::string_view text, unsigned int code_page) {
+  const int size = static_cast<int>(text.size());
+  std::wstring out(text.size(), L'\0');  // It never needs more characters than bytes.
+  out.resize(static_cast<std::size_t>(
+      size == 0 ? 0 : MultiByteToWideChar(code_page, 0, text.data(), size, out.data(), size)));
+  return out;
+}
+
+std::wstring windows_environment(const CommandEnvironment& extra) {
+  // Windows itself has some whose name begins with '='.
+  const auto name = [](std::wstring_view entry) { return entry.substr(0U, entry.find(L'=', 1U)); };
+  std::vector<std::wstring> entries;
+  const auto set = [&](std::wstring entry) {
+    const auto wanted = name(entry);
+    std::erase_if(entries, [&](const std::wstring& other) {
+      const auto had = name(other);
+      return CompareStringOrdinal(had.data(), static_cast<int>(had.size()), wanted.data(),
+                                  static_cast<int>(wanted.size()), TRUE) == CSTR_EQUAL;
+    });
+    entries.push_back(std::move(entry));
   };
-  char* const block = GetEnvironmentStringsA();
+  wchar_t* const block = GetEnvironmentStringsW();
   if (block == nullptr) throw std::runtime_error("cannot read the environment");
-  for (const char* at = block; *at != '\0'; at += std::strlen(at) + 1U) {
-    const std::string_view entry(at);
-    if (std::any_of(extra.begin(), extra.end(),
-                    [&](const auto& added) { return same_name(entry, added.first); })) {
-      continue;
-    }
-    out.append(entry);
-    out += '\0';
+  for (const wchar_t* at = block; *at != L'\0'; at += entries.back().size() + 1U) {
+    entries.emplace_back(at);
   }
-  FreeEnvironmentStringsA(block);
-  for (const auto& [name, value] : extra) {
-    out += name + '=' + value;
-    out += '\0';
-  }
-  out += '\0';
+  FreeEnvironmentStringsW(block);
+  for (const auto& [key, value] : extra) set(windows_text(key + '=' + value, CP_UTF8));
+  std::wstring out;
+  for (const auto& entry : entries) out.append(entry).push_back(L'\0');
+  out += L'\0';
   return out;
 }
 
@@ -258,9 +262,9 @@ void Process::start(const std::vector<std::string>& argv, const CommandEnvironme
                                  passed_on.data(), passed_on.size() * sizeof(HANDLE), nullptr,
                                  nullptr) != FALSE) &&
       CreateProcessA(nullptr, line.data(), nullptr, nullptr, passed_on.empty() ? FALSE : TRUE,
-                     EXTENDED_STARTUPINFO_PRESENT | CREATE_DEFAULT_ERROR_MODE, environment.data(),
-                     nullptr,
-                     &startup.StartupInfo, &started) != FALSE;
+                     EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
+                         CREATE_DEFAULT_ERROR_MODE,
+                     environment.data(), nullptr, &startup.StartupInfo, &started) != FALSE;
   const DWORD error = GetLastError();
   DeleteProcThreadAttributeList(attributes);
   if (!ok) {

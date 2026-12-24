@@ -185,6 +185,7 @@ add_library(tailcat_core STATIC
   src/perf.cpp
   src/perf_command.cpp
   src/server_ping.cpp
+  src/session_process.cpp
   src/exit_node.cpp
   src/extra_commands.cpp
   src/forward_command.cpp
@@ -363,6 +364,11 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_exec_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_exec COMMAND tailcat_exec_tests)
     set_tests_properties(tailcat_exec PROPERTIES TIMEOUT 120)
+
+    add_executable(tailcat_session_process_tests tests/session_process_test.cpp)
+    target_link_libraries(tailcat_session_process_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_session_process COMMAND tailcat_session_process_tests)
+    set_tests_properties(tailcat_session_process PROPERTIES TIMEOUT 120)
 
     add_executable(tailcat_exit_node_tests tests/exit_node_test.cpp)
     target_link_libraries(tailcat_exit_node_tests PRIVATE tailcat_core Threads::Threads)
