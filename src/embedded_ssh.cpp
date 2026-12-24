@@ -137,9 +137,13 @@ class ChildProcess {
     HANDLE child_stdin = nullptr;
     HANDLE child_stdout = nullptr;
     HANDLE child_stderr = nullptr;
-    if (!CreatePipe(&child_stdin, &stdin_write_, &sa, 0) ||
-        !CreatePipe(&stdout_read_, &child_stdout, &sa, 0) ||
-        !CreatePipe(&stderr_read_, &child_stderr, &sa, 0)) {
+    constexpr DWORD kPipeSize = 64U * 1024U;
+    // A program that does not read must not stop this thread.
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if (!CreatePipe(&child_stdin, &stdin_write_, &sa, kPipeSize) ||
+        !CreatePipe(&stdout_read_, &child_stdout, &sa, kPipeSize) ||
+        !CreatePipe(&stderr_read_, &child_stderr, &sa, kPipeSize) ||
+        !SetNamedPipeHandleState(stdin_write_, &mode, nullptr, nullptr)) {
       throw std::runtime_error("CreatePipe failed for embedded SSH shell");
     }
     SetHandleInformation(stdin_write_, HANDLE_FLAG_INHERIT, 0);
@@ -244,26 +248,25 @@ class ChildProcess {
     started_ = true;
   }
 
+  // Returns how much the program took, which is zero while it does not read. Once it
+  // reads no more at all, the rest is dropped, so that the client need not wait.
   std::size_t write_stdin(std::span<const std::uint8_t> data) {
-    if (!started_ || stdin_closed_ || data.empty()) return 0U;
+    if (!started_ || stdin_closed_) return data.size();
 #ifdef _WIN32
+    // Windows may refuse a write that does not fit as a whole.
     DWORD written = 0;
-    if (!WriteFile(stdin_write_, data.data(),
-                   static_cast<DWORD>(std::min<std::size_t>(data.size(), 1U << 20U)),
-                   &written, nullptr)) {
-      close_stdin();
-      return 0U;
+    if (WriteFile(stdin_write_, data.data(),
+                  static_cast<DWORD>(std::min<std::size_t>(data.size(), 4096U)), &written,
+                  nullptr)) {
+      return static_cast<std::size_t>(written);
     }
-    return static_cast<std::size_t>(written);
 #else
-    const int fd = pty_mode_ ? pty_master_fd_ : stdin_fd_;
-    if (fd < 0) return 0U;
-    const auto n = write(fd, data.data(), data.size());
-    if (n > 0) return static_cast<std::size_t>(n);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0U;
-    if (!pty_mode_) close_stdin();
-    return 0U;
+    const auto n = write(pty_mode_ ? pty_master_fd_ : stdin_fd_, data.data(), data.size());
+    if (n >= 0) return static_cast<std::size_t>(n);
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0U;
 #endif
+    close_stdin();
+    return data.size();
   }
 
   void close_stdin() noexcept {
@@ -295,17 +298,17 @@ class ChildProcess {
 #endif
   }
 
-  void pump_output(ssh_channel channel) {
-    if (!started_ || channel == nullptr) return;
-#ifndef _WIN32
-    if (pty_mode_) {
-      drain_pty(channel);
-      return;
-    }
-#endif
-    drain_one(channel, false);
-    drain_one(channel, true);
+  // Moves output to the client, but no more than it has room for: a slow client must
+  // slow down the program and not this thread. Returns the number of bytes.
+  std::size_t pump_output(ssh_channel channel) {
+    if (!started_ || channel == nullptr) return 0U;
+    client_full_ = false;
+    const auto total = drain(channel, false);
+    return total + drain(channel, true);
   }
+
+  // Whether the client had no room at the last pump_output.
+  bool client_full() const noexcept { return client_full_; }
 
   std::optional<int> poll_exit() {
     if (!started_ || exit_code_) return exit_code_;
@@ -364,52 +367,43 @@ class ChildProcess {
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
   }
-
-  void drain_pty(ssh_channel channel) {
-    std::array<std::uint8_t, 16U * 1024U> buffer{};
-    for (;;) {
-      if (pty_master_fd_ < 0) return;
-      const auto read_count = read(pty_master_fd_, buffer.data(), buffer.size());
-      if (read_count > 0) {
-        if (ssh_channel_write(channel, buffer.data(),
-                              static_cast<uint32_t>(read_count)) == SSH_ERROR) {
-          return;
-        }
-        continue;
-      }
-      if (read_count == 0) return;
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == EIO) return;
-      return;
-    }
-  }
 #endif
 
-  void drain_one(ssh_channel channel, bool stderr_stream) {
-    std::array<std::uint8_t, 16U * 1024U> buffer{};
-    for (;;) {
+  // Returns zero if there is nothing now, or nothing more.
+  std::size_t read_output(bool stderr_stream, std::span<std::uint8_t> buffer) {
 #ifdef _WIN32
-      HANDLE handle = stderr_stream ? stderr_read_ : stdout_read_;
-      if (handle == nullptr) return;
-      DWORD available = 0;
-      if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr) || available == 0) return;
-      DWORD read_count = 0;
-      const DWORD wanted = std::min<DWORD>(available, static_cast<DWORD>(buffer.size()));
-      if (!ReadFile(handle, buffer.data(), wanted, &read_count, nullptr) || read_count == 0) return;
-      const int wrote = stderr_stream
-                            ? ssh_channel_write_stderr(channel, buffer.data(), read_count)
-                            : ssh_channel_write(channel, buffer.data(), read_count);
+    const HANDLE handle = stderr_stream ? stderr_read_ : stdout_read_;
+    if (handle == nullptr) return 0U;
+    DWORD available = 0;
+    if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr) || available == 0) return 0U;
+    DWORD count = 0;
+    const DWORD wanted = std::min<DWORD>(available, static_cast<DWORD>(buffer.size()));
+    return ReadFile(handle, buffer.data(), wanted, &count, nullptr) ? count : 0U;
 #else
-      const int fd = stderr_stream ? stderr_fd_ : stdout_fd_;
-      if (fd < 0) return;
-      const auto read_count = read(fd, buffer.data(), buffer.size());
-      if (read_count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-      if (read_count <= 0) return;
-      const int wrote = stderr_stream
-                            ? ssh_channel_write_stderr(channel, buffer.data(), static_cast<uint32_t>(read_count))
-                            : ssh_channel_write(channel, buffer.data(), static_cast<uint32_t>(read_count));
+    const int fd = stderr_stream ? stderr_fd_ : pty_mode_ ? pty_master_fd_ : stdout_fd_;
+    if (fd < 0) return 0U;
+    const auto count = read(fd, buffer.data(), buffer.size());
+    return count > 0 ? static_cast<std::size_t>(count) : 0U;
 #endif
-      if (wrote == SSH_ERROR) return;
+  }
+
+  std::size_t drain(ssh_channel channel, bool stderr_stream) {
+    std::array<std::uint8_t, 32U * 1024U> buffer;
+    std::size_t total = 0U;
+    // Bounded, so that endless output cannot keep the client's input waiting.
+    for (int round = 0; round < 16; ++round) {
+      const auto room = std::min<std::size_t>(buffer.size(), ssh_channel_window_size(channel));
+      client_full_ = room == 0U;
+      if (client_full_) break;
+      const auto count = read_output(stderr_stream, std::span(buffer).first(room));
+      if (count == 0U) break;
+      const auto length = static_cast<std::uint32_t>(count);
+      const int wrote = stderr_stream ? ssh_channel_write_stderr(channel, buffer.data(), length)
+                                      : ssh_channel_write(channel, buffer.data(), length);
+      if (wrote == SSH_ERROR) break;
+      total += count;
     }
+    return total;
   }
 
   void stop() noexcept {
@@ -455,9 +449,13 @@ class ChildProcess {
 #endif
   bool started_ = false;
   bool stdin_closed_ = false;
+  bool client_full_ = false;
   std::optional<int> exit_code_;
 };
 
+// What belongs to one connection, and to the session that it carries. A client can have
+// another session after the first one, as OpenSSH does with ControlMaster, but no two at
+// a time.
 struct SessionContext {
   ssh_channel channel = nullptr;
   ssh_channel_callbacks_struct channel_callbacks{};
@@ -466,15 +464,38 @@ struct SessionContext {
   bool allow_shell = false;
   std::optional<FileService> files;
   const std::vector<std::string>* only_command = nullptr;
-  CommandEnvironment environment;
+  CommandEnvironment connection_environment;
+  CommandEnvironment environment;  // Also has the variables of the client.
   const std::vector<std::string>* authorized_key_blobs = nullptr;
   bool allow_none = false;
   bool pty_requested = false;
   int pty_width = 80;
   int pty_height = 24;
+  // What the client sent and the program has not taken yet.
+  std::vector<std::uint8_t> input;
+  std::size_t input_offset = 0U;
+  int quiet_rounds = 0;         // Since the program last read or wrote something.
+  std::size_t after_exit = 0U;  // Output that came after the end of the program.
   std::string error;
 
+  bool input_waits() const noexcept { return input_offset < input.size(); }
+
   bool started() const noexcept { return process != nullptr || sftp != nullptr; }
+
+  void end_session() {
+    process.reset();
+    sftp.reset();
+    if (channel != nullptr) ssh_channel_free(channel);
+    channel = nullptr;
+    environment = connection_environment;
+    pty_requested = false;
+    pty_width = 80;
+    pty_height = 24;
+    input.clear();
+    input_offset = 0U;
+    quiet_rounds = 0;
+    after_exit = 0U;
+  }
 };
 
 int auth_none(ssh_session, const char*, void* userdata) {
@@ -505,24 +526,6 @@ int auth_pubkey(ssh_session, const char*, ssh_key key, char signature_state,
                  context->authorized_key_blobs->end()
              ? SSH_AUTH_SUCCESS
              : SSH_AUTH_DENIED;
-}
-
-int channel_data(ssh_session, ssh_channel, void* data, uint32_t len, int is_stderr,
-                 void* userdata) {
-  auto* context = static_cast<SessionContext*>(userdata);
-  if (context == nullptr || is_stderr != 0 || !context->process) return 0;
-  try {
-    return static_cast<int>(context->process->write_stdin(
-        std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(data), len)));
-  } catch (const std::exception& e) {
-    context->error = e.what();
-    return 0;
-  }
-}
-
-void channel_eof(ssh_session, ssh_channel, void* userdata) {
-  auto* context = static_cast<SessionContext*>(userdata);
-  if (context != nullptr && context->process) context->process->close_stdin();
 }
 
 int channel_env(ssh_session, ssh_channel, const char* name, const char* value,
@@ -608,18 +611,48 @@ int channel_subsystem(ssh_session, ssh_channel, const char* subsystem, void* use
   }
 }
 
-void finish_channel(ssh_session session, ssh_channel channel, int exit_status) {
-  (void)ssh_channel_request_send_exit_status(channel, exit_status);
-  (void)ssh_channel_send_eof(channel);
-  (void)ssh_channel_close(channel);
+// Leaves it to the client to hang up. If we did, OpenSSH could fail to send a last small
+// message, and would then forget the output that it has not passed on yet.
+void finish_session(ssh_session session, SessionContext& context, int exit_status) {
+  (void)ssh_channel_request_send_exit_status(context.channel, exit_status);
+  (void)ssh_channel_send_eof(context.channel);
+  (void)ssh_channel_close(context.channel);
   (void)ssh_blocking_flush(session, 10000);
+  context.end_session();
+}
+
+// Moves what the client sent to the program. It is read here rather than in a callback of
+// libssh: what a callback does not take, it gets again only when more arrives, so the last
+// part could stay behind. Like this, it also stops the client from sending faster than the
+// program reads. Returns the number of bytes.
+std::size_t pump_input(SessionContext& context) {
+  constexpr std::size_t kStep = 32U * 1024U;
+  std::size_t total = 0U;
+  for (int round = 0; round < 64; ++round) {
+    if (!context.input_waits()) {
+      context.input.resize(kStep);
+      context.input_offset = 0U;
+      const int count = ssh_channel_read_nonblocking(context.channel, context.input.data(),
+                                                     static_cast<std::uint32_t>(kStep), 0);
+      context.input.resize(count > 0 ? static_cast<std::size_t>(count) : 0U);
+      if (count <= 0) {
+        if (ssh_channel_is_eof(context.channel) != 0) context.process->close_stdin();
+        break;
+      }
+    }
+    const auto taken = context.process->write_stdin(
+        std::span<const std::uint8_t>(context.input).subspan(context.input_offset));
+    if (taken == 0U) break;
+    context.input_offset += taken;
+    total += taken;
+  }
+  return total;
 }
 
 enum class SftpProgress { idle, active, finished };
 
-// Moves SFTP bytes between the channel and the server. SFTP input is read
-// here rather than in channel_data, because leaving bytes in libssh's buffer is
-// what stops the client from sending faster than requests are served.
+// Moves SFTP bytes between the channel and the server. Leaving bytes in libssh's buffer
+// is what stops the client from sending faster than requests are served.
 SftpProgress pump_sftp(SessionContext& context) {
   constexpr std::size_t kHighWater = 512U * 1024U;
   auto& sftp = *context.sftp;
@@ -688,7 +721,8 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
   context.allow_none = options.allow_none;
   context.allow_shell = options.allow_shell;
   context.only_command = &options.only_command;
-  context.environment = std::move(environment);
+  context.connection_environment = std::move(environment);
+  context.environment = context.connection_environment;
   context.files = options.files;
   try {
     binding = ssh_bind_new();
@@ -704,8 +738,6 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
     }
 
     context.channel_callbacks.userdata = &context;
-    context.channel_callbacks.channel_data_function = channel_data;
-    context.channel_callbacks.channel_eof_function = channel_eof;
     context.channel_callbacks.channel_pty_request_function = channel_pty;
     context.channel_callbacks.channel_shell_request_function = channel_shell;
     context.channel_callbacks.channel_pty_window_change_function = channel_window;
@@ -739,30 +771,37 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
       throw std::runtime_error("failed to create embedded SSH event loop");
     }
 
-    auto sftp_progress = SftpProgress::idle;
+    int wait_ms = 20;
     while (ssh_is_connected(session)) {
-      const int wait_ms = sftp_progress == SftpProgress::active ? 0 : 20;
       if (ssh_event_dopoll(event, wait_ms) == SSH_ERROR) break;
+      wait_ms = 20;
       if (context.sftp && context.channel != nullptr &&
           !ssh_channel_is_closed(context.channel)) {
-        sftp_progress = pump_sftp(context);
-        if (sftp_progress == SftpProgress::finished) {
-          finish_channel(session, context.channel, 0);
-          break;
-        }
+        const auto progress = pump_sftp(context);
+        if (progress == SftpProgress::active) wait_ms = 0;
+        if (progress == SftpProgress::finished) finish_session(session, context, 0);
       }
       if (context.process && context.channel != nullptr) {
-        context.process->pump_output(context.channel);
-        if (const auto code = context.process->poll_exit()) {
-          for (int i = 0; i < 5; ++i) {
-            context.process->pump_output(context.channel);
-            std::this_thread::sleep_for(2ms);
+        const auto exit_code = context.process->poll_exit();
+        const auto taken = pump_input(context);
+        const auto written = context.process->pump_output(context.channel);
+        auto& quiet = context.quiet_rounds;
+        quiet = taken + written > 0U ? 0 : quiet + 1;
+        // Soon again while there is something to do, because nothing wakes us then.
+        wait_ms = quiet == 0 ? 0 : quiet < 20 || context.input_waits() ? 2 : 20;
+        if (exit_code) {
+          // Its last output is still to be sent. More than a pipe can hold comes from
+          // another program that it left behind.
+          constexpr std::size_t kPipeLimit = 1024U * 1024U;
+          context.after_exit += written;
+          if ((quiet >= 5 && !context.process->client_full()) || context.after_exit > kPipeLimit) {
+            finish_session(session, context, *exit_code);
           }
-          finish_channel(session, context.channel, *code);
-          break;
         }
       }
-      if (context.channel != nullptr && ssh_channel_is_closed(context.channel)) break;
+      if (context.channel != nullptr && ssh_channel_is_closed(context.channel)) {
+        context.end_session();
+      }
       if (!context.error.empty()) throw std::runtime_error(context.error);
     }
   } catch (const std::exception& e) {
@@ -770,12 +809,7 @@ void run_ssh_session(NativeSocket fd, const std::string& host_key,
     state->error = e.what();
   }
 
-  context.process.reset();
-  context.sftp.reset();
-  if (context.channel != nullptr) {
-    ssh_channel_free(context.channel);
-    context.channel = nullptr;
-  }
+  context.end_session();
   if (event != nullptr) ssh_event_free(event);
   if (session != nullptr) {
     ssh_disconnect(session);
