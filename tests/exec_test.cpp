@@ -213,7 +213,9 @@ void test_process() {
 
   const auto data = pattern(3'000'000U);
   require(run({"echo"}, data).output == data, "3 MB through a command");
+}
 
+void test_broken_program() {
   const auto broken = std::filesystem::temp_directory_path() /
                       ("tailcat-exec-test-" +
                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
@@ -376,12 +378,19 @@ int main(int argc, char** argv) {
     tailcat::initialize_platform();
     tailcat::ignore_broken_pipes();
     g_self = std::filesystem::absolute(argv[0]).string();
-    test_find_program();
-    test_process();
-    test_two_commands();
-    test_connections();
-    test_vanished_client();
-    test_limit();
+    const std::vector<std::pair<const char*, void (*)()>> tests = {
+        {"find a program", test_find_program},
+        {"run a program", test_process},
+        {"a broken program", test_broken_program},
+        {"two commands", test_two_commands},
+        {"connections", test_connections},
+        {"a vanished client", test_vanished_client},
+        {"many connections", test_limit},
+    };
+    for (const auto& [name, test] : tests) {
+      std::cerr << "- " << name << std::endl;  // Shows where the test hangs, if it does.
+      test();
+    }
   } catch (const std::exception& e) {
     std::cerr << "exec test failed: " << e.what() << '\n';
     return EXIT_FAILURE;

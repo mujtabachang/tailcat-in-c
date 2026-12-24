@@ -124,7 +124,8 @@ std::string windows_command_line(const std::vector<std::string>& argv) {
   std::string out;
   for (const auto& argument : argv) {
     if (!out.empty()) out += ' ';
-    if (!argument.empty() && argument.find_first_of(" \t\n\v\"") == std::string::npos) {
+    // Some programs would replace * and ? outside of quotes by the names of files.
+    if (!argument.empty() && argument.find_first_of(" \t\n\v\"*?") == std::string::npos) {
       out += argument;
       continue;
     }
@@ -247,6 +248,9 @@ void Process::start(const std::vector<std::string>& argv, const CommandEnvironme
   startup.lpAttributeList = attributes;
   auto line = windows_command_line(argv);
   auto environment = windows_environment(extra);
+  // Windows shows a window about some broken programs, and we would wait for somebody to
+  // close it. The command itself does not get this setting.
+  (void)SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
   PROCESS_INFORMATION started{};
   const bool ok =
       (passed_on.empty() ||
@@ -254,7 +258,8 @@ void Process::start(const std::vector<std::string>& argv, const CommandEnvironme
                                  passed_on.data(), passed_on.size() * sizeof(HANDLE), nullptr,
                                  nullptr) != FALSE) &&
       CreateProcessA(nullptr, line.data(), nullptr, nullptr, passed_on.empty() ? FALSE : TRUE,
-                     EXTENDED_STARTUPINFO_PRESENT, environment.data(), nullptr,
+                     EXTENDED_STARTUPINFO_PRESENT | CREATE_DEFAULT_ERROR_MODE, environment.data(),
+                     nullptr,
                      &startup.StartupInfo, &started) != FALSE;
   const DWORD error = GetLastError();
   DeleteProcThreadAttributeList(attributes);
