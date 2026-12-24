@@ -5,18 +5,29 @@
 #   scripts/release-macos.sh 0.2.0-beta.5            build, test and package
 #   scripts/release-macos.sh 0.2.0-beta.5 --upload   and add it to the release
 #
+# With --skip-tests, it neither builds nor runs the tests. Use that only if
+# GitHub's macOS job passed on the same code.
+#
 # Needs an Apple silicon Mac with cmake, ninja, gh and Homebrew.
 set -euo pipefail
 
-version=${1:?usage: scripts/release-macos.sh VERSION [--upload]}
-upload=${2:-}
+version=${1:?usage: scripts/release-macos.sh VERSION [--skip-tests] [--upload]}
+shift
+tests=ON
+upload=
+for option; do
+  case "${option}" in
+    --skip-tests) tests=OFF ;;
+    --upload) upload=yes ;;
+    *) echo "error: unknown option ${option}" >&2; exit 1 ;;
+  esac
+done
 repository=${TAILCAT_REPOSITORY:-mujtabachang/tailcat-in-c}
 minimum_macos=15.0
 package="tailcat-${version}-macos-arm64.tar.gz"
 
 fail() { echo "error: $*" >&2; exit 1; }
 
-[[ -z "${upload}" || "${upload}" == "--upload" ]] || fail "unknown option ${upload}"
 [[ "$(uname -sm)" == "Darwin arm64" ]] || fail "this needs an Apple silicon Mac"
 
 temporary=${TMPDIR:-/tmp}
@@ -39,12 +50,16 @@ cmake -S "${work}/source" -B "${work}/build" -G Ninja \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="${minimum_macos}" \
   -DCMAKE_C_FLAGS="${flags}" -DCMAKE_CXX_FLAGS="${flags}" \
   -DOPENSSL_ROOT_DIR="${work}/openssl" \
-  -DTAILCAT_VERSION="${version}" -DTAILCAT_BUILD_TESTS=ON -DTAILCAT_PORTABLE=ON \
+  -DTAILCAT_VERSION="${version}" -DTAILCAT_BUILD_TESTS="${tests}" -DTAILCAT_PORTABLE=ON \
   > "${work}/configure.log" 2>&1 || { tail -40 "${work}/configure.log"; fail "configure"; }
 grep -q "^OPENSSL_CRYPTO_LIBRARY:FILEPATH=${work}/openssl/lib/libcrypto.a$" "${work}/build/CMakeCache.txt" ||
   fail "the build uses another OpenSSL"
 cmake --build "${work}/build" > "${work}/build.log" 2>&1 || { tail -40 "${work}/build.log"; fail "build"; }
-ctest --test-dir "${work}/build" --output-on-failure --timeout 180 -j 4
+if [[ "${tests}" == ON ]]; then
+  ctest --test-dir "${work}/build" --output-on-failure --timeout 180 -j 4
+else
+  echo "Skipped the tests."
+fi
 
 mkdir "${work}/package" "${work}/check"
 cmake --install "${work}/build" --prefix "${work}/install" > /dev/null
@@ -72,7 +87,7 @@ shasum -a 256 "${package}" >> SHA256SUMS
 sort -k 2 -o SHA256SUMS SHA256SUMS
 cat SHA256SUMS
 
-if [[ "${upload}" == "--upload" ]]; then
+if [[ -n "${upload}" ]]; then
   gh release upload "v${version}" "${package}" SHA256SUMS -R "${repository}" --clobber
   echo "Added ${package} to v${version}."
 else

@@ -24,7 +24,7 @@ Before changing `VERSION`:
 6. It installs each executable into a clean staging directory and verifies `tailcat --version`.
 7. It packages the downloads, then unpacks and runs each one on a clean system.
 8. Only after all of these jobs succeed does it create the Git tag and GitHub Release.
-9. On an Apple silicon Mac, run `scripts/release-macos.sh <version> --upload`. It builds the tag, runs the tests, checks the program, and adds the macOS download and its checksum to the release. Without `--upload` it changes nothing on GitHub.
+9. On an Apple silicon Mac, run `scripts/release-macos.sh <version> --upload`. It builds the tag, runs the tests, checks the program, and adds the macOS download and its checksum to the release. Without `--upload` it changes nothing on GitHub. If GitHub's macOS job passed on the same code, `--skip-tests` leaves out the tests.
 
 A pull request that changes `release.yml` runs everything except the last step.
 
