@@ -22,12 +22,13 @@ network namespaces. Nothing reaches the real network.
   options    like nat, with the options of ping, serve, genkey and forward
   services   like nat, with servers that run commands, and the ways to use a proxy
   perf       like nat, with tests of the throughput
+  names      like nat, with servers that have a name in DNS, for ssh and cp
   reconnect  like nat, but over the relay, which restarts while the client uses it
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
 """
-import concurrent.futures, json, os, re, signal, subprocess, sys, tempfile, time
+import concurrent.futures, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 ALL = """
 cpp cpp open
@@ -59,6 +60,9 @@ go cpp services
 cpp cpp perf
 cpp go perf
 go cpp perf
+cpp cpp names
+cpp go names
+go cpp names
 cpp cpp reconnect
 go cpp reconnect
 """
@@ -245,6 +249,40 @@ def try_services():
     check('socks ADDRESS COMMAND', r.stdout == 'hi one\nhi two\nhi one\nhi two\nhi one\n' and r.returncode == code, r)
     r = run(C, BIN[cli], me, 'socks', *ask, two, one, 'server.tailcat', '127.0.0.1')
     check('socks COMMAND', r.stdout == 'hi two\nhi one\nrefused\nrefused\n' and r.returncode == code, r)
+    return report()
+
+
+def try_names():
+    client_key = f'{W}/client.json'
+    public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
+    me = f'--key={client_key}'
+    sh('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', f'{W}/id')
+    addresses = {}
+    for name, *args in (('open', 'no-auth-ssh'), ('keys', f'--ssh-authorized-keys={W}/id.pub', 'ssh'),
+                        ('allow', f'--allow={public}', 'no-auth-ssh')):
+        start(S, name, BIN[srv], '--key=new', 'serve', *args)
+        addresses[f'{name}.test'] = find(name, r'(tc[\w-]{40,})')
+    os.makedirs(f'/etc/netns/{C}')
+    with open(f'/etc/netns/{C}/resolv.conf', 'w') as f:
+        f.write('nameserver 127.0.0.1\n')
+    start(C, 'dns', sys.executable, '-c', DNS, json.dumps({k: f'tailcat={v}' for k, v in addresses.items()}))
+    time.sleep(.5)
+
+    r = run(C, BIN[cli], me, 'ssh', 'open.test', 'echo', 'hi')
+    check('refuses a server that is open to everybody',
+          r.returncode not in (0, 'timeout') and not r.stdout and '--skip-dns-safety-check' in r.stderr, r)
+    r = run(C, BIN[cli], me, 'ssh', '--skip-dns-safety-check', 'open.test', 'echo', 'hi')
+    check('without the check', r.stdout == 'hi\n' and r.returncode == 0, r)
+    r = run(C, BIN[cli], me, 'ssh', addresses['open.test'], 'echo', 'hi')
+    check('its address, which can be secret', r.stdout == 'hi\n' and r.returncode == 0, r)
+    r = run(C, BIN[cli], me, 'ssh', '-i', f'{W}/id', 'keys.test', 'echo', 'hi')
+    check('a server that wants an SSH key', r.stdout == 'hi\n' and r.returncode == 0, r)
+    r = run(C, BIN[cli], me, 'ssh', 'allow.test', 'echo', 'hi')
+    check('a server that does not answer strangers', r.stdout == 'hi\n' and r.returncode == 0, r)
+    r = run(C, BIN[cli], me, 'ssh', 'missing.test', 'echo', 'hi')
+    check('no such name', r.returncode not in (0, 'timeout') and not r.stdout, r)
+    r = run(C, BIN[cli], me, 'cp', f'{W}/id.pub', f'open.test:{W}/copy')
+    check('cp', r.returncode == 0 and read('copy') == read('id.pub'), r)
     return report()
 
 
@@ -562,6 +600,24 @@ for name, (want, ask) in checks.items():
 print(f"{len(checks) - bad} of {len(checks)} ways work")
 sys.exit(bad > 0)
 '''
+# Answers questions for TXT records.
+DNS = r'''
+import json, socket, struct, sys
+records = json.loads(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 53))
+while True:
+    query, peer = s.recvfrom(4096)
+    at, labels = 12, []
+    while query[at]:
+        labels.append(query[at + 1:at + 1 + query[at]].decode())
+        at += query[at] + 1
+    text = records.get(".".join(labels), "").encode() if query[at + 1:at + 3] == b"\0\x10" else b""
+    answer = b"".join(bytes([len(text[i:i + 255])]) + text[i:i + 255] for i in range(0, len(text), 255))
+    if answer: answer = b"\xc0\x0c" + struct.pack(">HHIH", 16, 1, 60, len(answer)) + answer
+    s.sendto(query[:2] + struct.pack(">HHHHH", 0x8180 if answer else 0x8183, 1, bool(answer), 0, 0) +
+             query[12:at + 5] + answer, peer)
+'''
 FIREWALL = '''
 table inet fw {
   set asked { type inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout 5m; }
@@ -624,6 +680,8 @@ try:
         sys.exit(not try_perf())
     if scenario == 'reconnect':
         sys.exit(not try_reconnect())
+    if scenario == 'names':
+        sys.exit(not try_names())
     if scenario == 'services':
         sys.exit(not try_services())
     start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
@@ -680,5 +738,6 @@ finally:
         p.kill()
     for p in procs:
         p.wait()
+    shutil.rmtree(f'/etc/netns/c{U}', ignore_errors=True)
     for name in reversed(spaces):
         sh('ip', 'netns', 'del', name, check=False)

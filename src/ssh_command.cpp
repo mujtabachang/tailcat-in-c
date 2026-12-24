@@ -3,26 +3,32 @@
 
 #include "tailcat/ssh_command.hpp"
 
+#include "tailcat/address_resolver.hpp"
 #include "tailcat/exit_node.hpp"
 #include "tailcat/protocol.hpp"
+#include "tailcat/tunnel_ssh.hpp"
 
+#include <libssh/libssh.h>
 #include <sodium.h>
 
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -127,6 +133,7 @@ struct ParsedSshArgs {
   std::string port = "22";
   std::string identity_file;
   std::string destination;
+  bool check_dns_name = true;
   std::vector<std::string> ssh_tail;
 };
 
@@ -165,6 +172,7 @@ ParsedSshArgs parse_ssh_args(const std::vector<std::string>& args) {
       continue;
     }
     if (options && arg == "--skip-dns-safety-check") {
+      out.check_dns_name = false;
       continue;
     }
     out.destination = arg;
@@ -172,7 +180,7 @@ ParsedSshArgs parse_ssh_args(const std::vector<std::string>& args) {
     break;
   }
   if (out.destination.empty()) {
-    throw std::invalid_argument("ssh requires [user@]<tc-address>");
+    throw std::invalid_argument("ssh requires [user@]<tc-address|dns-name>");
   }
   out.port = parse_ssh_port(out.port);
   out.ssh_tail.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
@@ -211,13 +219,17 @@ int exec_program(std::string_view program, const std::vector<std::string>& args)
 
 struct RemoteSpec {
   std::string user;
-  std::string address;
+  std::string host;  // An address or a DNS name.
   std::string path;
 };
 
 std::optional<RemoteSpec> parse_tailcat_remote(std::string_view operand) {
   const auto colon = operand.find(':');
-  if (colon == std::string_view::npos) return std::nullopt;
+  // As for scp, "./a:b" is a file here, and "C:/a" as well.
+  if (colon == std::string_view::npos || colon <= 1U ||
+      operand.substr(0U, colon).find_first_of("/\\") != std::string_view::npos) {
+    return std::nullopt;
+  }
   std::string host(operand.substr(0U, colon));
   RemoteSpec out;
   const auto at = host.find('@');
@@ -225,9 +237,7 @@ std::optional<RemoteSpec> parse_tailcat_remote(std::string_view operand) {
     out.user = host.substr(0U, at);
     host.erase(0U, at + 1U);
   }
-  if (host.rfind("tc", 0) != 0) return std::nullopt;
-  (void)parse_tailcat_addr(host);
-  out.address = std::move(host);
+  out.host = std::move(host);
   out.path = std::string(operand.substr(colon + 1U));
   return out;
 }
@@ -271,6 +281,28 @@ std::vector<std::string> ssh_transport_options(const std::string& proxy) {
       "-o", "LogLevel ERROR",
       "-o", "ProxyCommand=" + proxy,
   };
+}
+
+// Whether a stranger can log in: somebody with a new key and nothing to show to the SSH
+// server. Does not run anything there.
+bool open_to_strangers(const std::string& address, const std::string& port,
+                       const std::string& user, bool verbose) {
+  TunnelSshOptions options;
+  options.server = parse_tailcat_addr(address);
+  options.port = port;
+  options.identity = generate_node_key();
+  options.timeout = std::chrono::seconds(10);
+  bool open = false;
+  try {
+    run_tunnel_ssh(std::move(options), [&](ssh_session session) {
+      open = ssh_userauth_none(session, user.empty() ? nullptr : user.c_str()) == SSH_AUTH_SUCCESS;
+    });
+  } catch (const std::exception& e) {
+    // A server that only lets some keys in does not answer strangers. Any other problem
+    // comes again with the real connection.
+    if (verbose) std::cerr << "# a stranger cannot connect: " << e.what() << '\n';
+  }
+  return open;
 }
 
 }  // namespace
@@ -337,11 +369,19 @@ int run_ssh_command(const std::vector<std::string>& args, bool verbose,
     user = address.substr(0U, at);
     address.erase(0U, at + 1U);
   }
-  if (address.rfind("tc", 0) != 0) {
-    throw std::invalid_argument(
-        "native tailcat ssh currently requires a tc... address");
+  const auto resolved = resolve_tailcat_address_argument(address);
+  address = resolved.address;
+  if (resolved.via_dns && parsed.check_dns_name &&
+      open_to_strangers(address, parsed.port, user, verbose)) {
+    throw std::runtime_error(
+        "refusing to connect to " + resolved.dns_name + ": its SSH server is open to everybody.\n\n"
+        "The Tailcat address in its DNS record is public, and the server let a new key in\n"
+        "without any SSH credentials. Anyone who reads that record can get a shell.\n\n"
+        "If this is your server, stop it now. Start it again only with one of these:\n\n"
+        "  tailcat serve --allow=<nodekey of the client> ...\n"
+        "  tailcat serve --ssh-authorized-keys=<keys> ssh\n\n"
+        "To connect anyway, use --skip-dns-safety-check.");
   }
-  (void)parse_tailcat_addr(address);
 
   const auto proxy = ssh_proxy_command(current_executable_path(), address,
                                        parsed.port, verbose, key_name);
@@ -367,6 +407,7 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
   std::string port = "22";
   std::string identity_file;
   std::optional<RemoteSpec> remote;
+  std::string address;
   std::vector<std::string> operands;
   operands.reserve(args.size());
 
@@ -386,19 +427,28 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
       identity_file = args[i];
       continue;
     }
+    if (arg.starts_with('-')) {  // For scp, some with a value.
+      operands.push_back(arg);
+      if (arg.size() == 2U && std::string_view("cDFJloSX").find(arg[1]) != std::string_view::npos &&
+          i + 1U < args.size()) {
+        operands.push_back(args[++i]);
+      }
+      continue;
+    }
 
     const auto candidate = parse_tailcat_remote(arg);
     if (!candidate) {
       operands.push_back(arg);
       continue;
     }
-    if (remote && remote->address != candidate->address) {
+    if (remote && remote->host != candidate->host) {
       throw std::invalid_argument("all remote cp paths must name the same server");
     }
+    if (!remote) address = resolve_tailcat_address_argument(candidate->host).address;
     remote = *candidate;
     std::string rewritten;
     if (!candidate->user.empty()) rewritten = candidate->user + "@";
-    rewritten += ssh_destination_host(candidate->address);
+    rewritten += ssh_destination_host(address);
     rewritten.push_back(':');
     rewritten += candidate->path;
     operands.push_back(std::move(rewritten));
@@ -406,10 +456,10 @@ int run_scp_command(const std::vector<std::string>& args, bool verbose,
 
   if (!remote) {
     throw std::invalid_argument(
-        "cp requires one remote operand of the form [user@]tc...:path");
+        "cp requires one remote operand of the form [user@]<tc-address|dns-name>:path");
   }
 
-  const auto proxy = ssh_proxy_command(current_executable_path(), remote->address,
+  const auto proxy = ssh_proxy_command(current_executable_path(), address,
                                        port, verbose, key_name);
   std::vector<std::string> scp_args = {"scp"};
   if (scp_supports_sftp_flag()) scp_args.emplace_back("-s");
