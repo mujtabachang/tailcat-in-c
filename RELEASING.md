@@ -11,7 +11,7 @@ Before changing `VERSION`:
 1. The exact current `main` commit must pass the Linux and Windows `build` jobs, and all tests on a Mac. GitHub often has no free macOS machine and then cancels the macOS job after 15 minutes. That does not hold up a release, because `scripts/release-macos.sh` runs the same tests.
 2. Transport changes must preserve the C++↔C++ and pinned upstream Go↔C++ interoperability gate.
 3. SSH changes must preserve the separate embedded-SSH interoperability gate.
-4. Update the feature matrix in `README.md`; do not describe a partial feature as complete.
+4. Update `CHANGELOG.md` and the feature matrix in `README.md`; do not describe a partial feature as complete.
 5. While required parity items remain, use a prerelease semantic version such as `0.2.0-beta.1`.
 
 ## Create a release
