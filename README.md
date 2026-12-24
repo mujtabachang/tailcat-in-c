@@ -310,7 +310,7 @@ The shipped program is C/C++. CMake pins the native dependencies used by the imp
 
 A new server measures the delay to each relay and uses the nearest one. `genkey` does the same once and saves the result, so the key's address stays valid; `--region` picks another relay. Keys made by 0.2.0-beta.3 or earlier without `--region` keep the relay that their address names.
 
-Connections start through the relay. Both sides then tell each other their addresses and try to connect directly over UDP, also through NATs. If that works, traffic goes straight to the other side, usually within seconds; if it stops working, traffic returns to the relay. WireGuard encrypts everything end to end either way, so a relay only sees ciphertext. `--verbose` shows when the path changes.
+Connections start through the relay. Both sides then tell each other their addresses and try to connect directly over UDP, also through NATs. If that works, traffic goes straight to the other side, usually within seconds; if it stops working, traffic returns to the relay. WireGuard encrypts everything end to end either way, so a relay only sees ciphertext. `--verbose` shows when the path changes. If the link to the relay drops, running commands connect to it again, and their connections continue.
 
 Some NATs prevent a direct path, mainly those that use a different port for each destination, and so do firewalls that block UDP. Then all traffic uses the relay. Set `TS_DEBUG_NEVER_DIRECT_UDP=true` to always use the relay, for example because the other side should not learn your IP address. To use relays of your own, give the URL of their DERP map with `--derpmap-url` or in `TAILCAT_DERPMAP_URL`.
 

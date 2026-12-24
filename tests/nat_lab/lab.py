@@ -22,6 +22,7 @@ network namespaces. Nothing reaches the real network.
   options    like nat, with the options of ping, serve, genkey and forward
   services   like nat, with servers that run commands, and the ways to use a proxy
   perf       like nat, with tests of the throughput
+  reconnect  like nat, but over the relay, which restarts while the client uses it
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
@@ -58,6 +59,8 @@ go cpp services
 cpp cpp perf
 cpp go perf
 go cpp perf
+cpp cpp reconnect
+go cpp reconnect
 """
 
 
@@ -137,6 +140,56 @@ def check(what, ok, shown=''):
 def report():
     print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
     return not bad
+
+
+def try_reconnect():
+    names = [f'{i:05}-{"x" * 100}' for i in range(5000)]
+    os.mkdir(f'{W}/files')
+    for name in names:
+        open(f'{W}/files/{name}', 'w').close()
+    start(S, 'server', BIN[srv], '--key=new', 'serve', f'--files={W}/files', '9000')
+    address = find('server', r'(tc[\w-]{40,})')
+
+    def interrupted(*args, pieces=(), restart=1.0):
+        """Runs a client, whose relay ends after some time and is back a second later."""
+        global relay
+        with open(f'{W}/out', 'w+') as out, open(f'{W}/err', 'w+') as err:
+            p = subprocess.Popen(['ip', 'netns', 'exec', C, 'env', 'TS_DEBUG_NEVER_DIRECT_UDP=true', BIN[cli], '--key=new', *args],
+                                 stdin=subprocess.PIPE, stdout=out, stderr=err, text=True,
+                                 env=dict(os.environ, HOME=f'{W}/{C}', XDG_CONFIG_HOME=f'{W}/{C}', TS_DEBUG_USE_DERP_HTTP='true',
+                                          TAILCAT_DERPMAP_URL=f'http://{RELAY}:3340/derpmap.json'))
+            procs.append(p)
+
+            def send():
+                for piece in pieces:
+                    p.stdin.write(piece)
+                    p.stdin.flush()
+                    time.sleep(.1)
+                p.stdin.close()
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                sent = pool.submit(send)
+                time.sleep(restart)
+                running = p.poll() is None
+                relay.kill()
+                relay.wait()
+                time.sleep(1)
+                relay = start(R, 'relay', os.environ['LAB_RELAY'], RELAY, f'{W}/map.json')
+                time.sleep(.5)
+                try:
+                    p.wait(40)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                failed = sent.exception()
+            out.seek(0)
+            err.seek(0)
+            return running, p.returncode, out.read(), f'{err.read()[-600:]} {failed or ""}'
+
+    pieces = [f'{i:06}' * 5000 for i in range(50)]
+    running, code, out, err = interrupted(address, '9000', pieces=['e', *pieces], restart=2)
+    check('a pipe', running and code == 0 and out == ''.join(pieces) and 'reconnected to the relay' in err, (running, code, len(out), err))
+    running, code, out, err = interrupted('ls', address)
+    check('ls', running and code == 0 and sorted(out.split()) == names and 'reconnected to the relay' in err, (running, code, len(out), err))
+    return report()
 
 
 def try_services():
@@ -557,6 +610,8 @@ try:
         sys.exit(not try_options())
     if scenario == 'perf':
         sys.exit(not try_perf())
+    if scenario == 'reconnect':
+        sys.exit(not try_reconnect())
     if scenario == 'services':
         sys.exit(not try_services())
     start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
