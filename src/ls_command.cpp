@@ -8,6 +8,7 @@
 #include "tailcat/data_plane.hpp"
 #include "tailcat/derp_http.hpp"
 #include "tailcat/derp_map.hpp"
+#include "tailcat/derp_reconnect.hpp"
 #include "tailcat/direct_transport.hpp"
 #include "tailcat/protocol.hpp"
 #include "tailcat/sftp_server.hpp"
@@ -193,7 +194,8 @@ int run_ls_command(const std::vector<std::string>& args, bool verbose,
   const auto node = primary_derp_node(region);
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
-  DirectTransport paths(derp, identity, direct_options(node, verbose));
+  ReconnectingDerpTransport relay(derp, log_relay_change);
+  DirectTransport paths(relay, identity, direct_options(node, verbose));
   TailcatClientDataPlane data(paths, identity, std::move(info));
   data.connect(15s);
   auto stream = data.dial(22U);
