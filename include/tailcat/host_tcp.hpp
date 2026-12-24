@@ -33,6 +33,10 @@ class HostTcpStream {
   // Sends what the socket accepts without blocking. Returns the number of bytes
   // sent, which is zero while its buffer is full.
   std::size_t write_some(std::span<const std::uint8_t> data);
+  // Windows sometimes loses the end of the data at a Unix socket if it comes right behind
+  // the data, and then the other program waits for it forever. So this is false there until
+  // shortly after the last write. Elsewhere it is always true.
+  bool can_shutdown_write() const noexcept;
   void shutdown_write();
   // Ends the connection in both directions and wakes a thread blocked in
   // read_some().

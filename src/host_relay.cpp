@@ -33,7 +33,7 @@ bool HostRelay::pump_to_host() {
     to_host_offset_ += sent;
     return sent > 0U;
   }
-  if (tunnel_->eof() && !host_write_shutdown_) {
+  if (tunnel_->eof() && !host_write_shutdown_ && host_->can_shutdown_write()) {
     host_->shutdown_write();
     host_write_shutdown_ = true;
   }

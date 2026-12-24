@@ -441,6 +441,14 @@ void test_unix_sockets() {
     }
   });
 
+  // If a check fails, the service still waits for a connection.
+  struct Release {
+    std::thread& thread;
+    ~Release() {
+      if (thread.joinable()) thread.detach();
+    }
+  } release{service};
+
   const auto spec = parse({"81:unix:" + path, "unix:" + path});
   tailcat::check_socket_target(spec.tcp_target(81U));
   Tunnel tunnel;

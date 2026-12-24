@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -263,6 +264,28 @@ struct HostTcpStream::Impl {
   ~Impl() { close_socket(socket); }
   NativeSocket socket = kInvalidSocket;
   std::atomic<bool> closed{false};
+  // Whether this is a Unix socket on Windows, which sometimes does not wake a thread in
+  // recv() at the end of the data. That happens at both ends of the connection.
+  bool misses_end = false;
+#ifdef _WIN32
+  // Looks at the socket again and again instead. False means that it was closed here.
+  bool wait_readable() const {
+    while (!closed) {
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(socket, &readable);
+      timeval step{};
+      step.tv_usec = 100'000;
+      // After an error, recv() reports it.
+      if (::select(0, &readable, nullptr, nullptr, &step) != 0) return !closed;
+    }
+    return false;
+  }
+#endif
+  // For the other end, see can_shutdown_write. In a test, 20 ms were enough on a busy
+  // computer.
+  static constexpr std::chrono::milliseconds kPauseBeforeEnd{50};
+  std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 };
 
 HostTcpStream::HostTcpStream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -277,8 +300,11 @@ std::shared_ptr<HostTcpStream> HostTcpStream::connect(const std::string& host,
 }
 
 std::shared_ptr<HostTcpStream> HostTcpStream::connect_unix(const std::string& path) {
-  return std::shared_ptr<HostTcpStream>(
-      new HostTcpStream(std::make_unique<Impl>(connect_unix_socket(path))));
+  auto impl = std::make_unique<Impl>(connect_unix_socket(path));
+#ifdef _WIN32
+  impl->misses_end = true;
+#endif
+  return std::shared_ptr<HostTcpStream>(new HostTcpStream(std::move(impl)));
 }
 
 std::vector<std::uint8_t> HostTcpStream::read_some(std::size_t max_bytes) {
@@ -288,6 +314,9 @@ std::vector<std::uint8_t> HostTcpStream::read_some(std::size_t max_bytes) {
   std::vector<std::uint8_t> buffer(max_bytes);
   for (;;) {
 #ifdef _WIN32
+    if (impl_->misses_end && !impl_->wait_readable()) {
+      throw std::runtime_error("read from closed host TCP socket");
+    }
     const int received = ::recv(impl_->socket,
                                 reinterpret_cast<char*>(buffer.data()),
                                 static_cast<int>(buffer.size()), 0);
@@ -339,6 +368,7 @@ void HostTcpStream::write_all(std::span<const std::uint8_t> data) {
     }
     if (sent == 0) throw std::runtime_error("send returned zero bytes");
     offset += static_cast<std::size_t>(sent);
+    if (impl_->misses_end) impl_->last_write = std::chrono::steady_clock::now();
   }
 }
 
@@ -363,7 +393,10 @@ std::size_t HostTcpStream::write_some(std::span<const std::uint8_t> data) {
 #else
   const auto sent = ::send(impl_->socket, data.data(), data.size(), kSendFlags);
 #endif
-  if (sent >= 0) return static_cast<std::size_t>(sent);
+  if (sent >= 0) {
+    if (impl_->misses_end) impl_->last_write = std::chrono::steady_clock::now();
+    return static_cast<std::size_t>(sent);
+  }
   const int error = last_socket_error();
 #ifdef _WIN32
   const bool full = error == WSAEWOULDBLOCK;
@@ -372,6 +405,11 @@ std::size_t HostTcpStream::write_some(std::span<const std::uint8_t> data) {
 #endif
   if (full || interrupted(error)) return 0U;
   throw std::runtime_error(socket_error("send", error));
+}
+
+bool HostTcpStream::can_shutdown_write() const noexcept {
+  return !impl_->misses_end ||
+         std::chrono::steady_clock::now() - impl_->last_write >= Impl::kPauseBeforeEnd;
 }
 
 void HostTcpStream::shutdown_write() {
@@ -389,6 +427,12 @@ void HostTcpStream::shutdown_write() {
 void HostTcpStream::close() noexcept {
   if (!impl_ || impl_->closed.exchange(true)) return;
 #ifdef _WIN32
+  if (impl_->misses_end) {
+    // Another thread may be about to look at the socket again, so its number must not
+    // go to another one yet.
+    (void)::shutdown(impl_->socket, SD_BOTH);
+    return;
+  }
   close_socket(impl_->socket);
   impl_->socket = kInvalidSocket;
 #else
