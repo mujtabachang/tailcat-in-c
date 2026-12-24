@@ -223,6 +223,18 @@ def try_services():
     if cli == 'cpp':
         r = run(C, BIN[cli], me, 'ls', address)
         check('no files next to it', r.returncode == 1 and not r.stdout, r)
+    # The command takes its input only after all buffers are full.
+    _, address = serve('shell', 'no-auth-ssh')
+    r = run(C, BIN[cli], me, 'ssh', address, 'sleep 1; cat', data=data)
+    check('3 MB through a slow command over SSH', r.returncode == 0 and r.stdout == data, (r.returncode, len(r.stdout), r.stderr[-200:]))
+    r = run(C, 'sh', '-c', f'{BIN[cli]} {me} ssh {address} "head -c 1000000 /dev/zero" | (sleep 2; wc -c)')
+    check('output for a client that pauses', r.stdout.strip() == '1000000', r)
+    shared = ['ssh', '-o', f'ProxyCommand={BIN[cli]} {me} {address} 22', '-o', 'StrictHostKeyChecking=no',
+              '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'ControlMaster=auto',
+              '-o', f'ControlPath={W}/mux', '-o', 'ControlPersist=3', 'x']
+    answers = [run(C, *shared, f'cat; exit {i}', data=f'{i}') for i in (1, 2, 3)]
+    check('sessions that share a connection', [(r.returncode, r.stdout, r.stderr) for r in answers] ==
+          [(1, '1', ''), (2, '2', ''), (3, '3', '')], answers)
 
     # One proxy, which reaches several servers by their addresses.
     one = serve('one', '--', 'sh', '-c', 'cat; echo " one"')[1]
