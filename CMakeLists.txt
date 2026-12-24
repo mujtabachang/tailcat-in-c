@@ -227,6 +227,7 @@ add_library(tailcat_core STATIC
   src/sftp_server.cpp
   src/socket_bridge.cpp
   src/stun.cpp
+  src/tunnel_ssh.cpp
   src/client_network.cpp
   src/client_session.cpp
   src/ls_command.cpp)

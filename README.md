@@ -23,7 +23,7 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; `serve -- COMMAND` runs a command for each connection; upstream's experimental `--hybrid` option remains |
 | `ping`, `parse`, `resolve` | ✅ | Native implementations; `ping --until-direct` waits for a direct path |
 | `perf` | ✅ | Throughput and latency over TCP and UDP, in both directions; compatible with upstream both ways |
-| DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
+| DNS `tailcat=` TXT names | ✅ | Native TXT resolution and anti-leak address classification; `ssh` refuses a server with a public name that lets everybody in |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
 | SOCKS5 | ✅ | TCP CONNECT and UDP ASSOCIATE to one Tailcat server and, if it is an exit node, to other hosts, and to any number of servers by their `tc...` addresses; can run a single command with the proxy |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
@@ -80,6 +80,8 @@ tailcat ssh tc...
 tailcat ssh user@tc...
 tailcat ssh tc... uname -a
 ```
+
+Instead of the address, `ssh` and `cp` also take a DNS name with a `tailcat=` TXT record. Everybody can read that record, so `ssh` first tries to log in as a stranger would: with a new key and without SSH credentials. If the server accepts that, `ssh` refuses to connect. `--skip-dns-safety-check` skips this check, which can take ten seconds if the server uses `--allow`.
 
 Tailcat launches the system OpenSSH client with Tailcat as its `ProxyCommand`. The proxy stream is unbuffered and binary-safe.
 
