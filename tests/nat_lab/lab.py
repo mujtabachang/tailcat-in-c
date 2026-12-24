@@ -226,7 +226,8 @@ def try_perf():
     check('a second test', r.returncode == 1 and 'busy with another test' in r.stderr, r)
     p.send_signal(signal.SIGINT)
     p.wait()
-    relayed = ['env', 'TS_DEBUG_NEVER_DIRECT_UDP=true', BIN[cli], me, 'perf', '--time=1s', '--timeout=2s']
+    # The Go client needs two seconds on GitHub's computers before it says anything.
+    relayed = ['env', 'TS_DEBUG_NEVER_DIRECT_UDP=true', BIN[cli], me, 'perf', '--time=1s', '--timeout=8s']
     r = run(C, *relayed, address)
     check('no relay unasked', r.returncode == 1 and 'no direct path to the server' in r.stderr, r)
     for _ in range(3):  # The Go client's goodbye can get lost. The server then waits a little.
