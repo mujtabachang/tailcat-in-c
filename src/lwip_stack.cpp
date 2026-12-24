@@ -66,6 +66,7 @@ struct LwipTcpStream::Impl {
   Ip6Address local_address{};
   std::uint16_t local_port = 0;
   Ip6Address remote_address{};
+  std::uint16_t remote_port = 0;
   bool is_connected = false;
   bool is_eof = false;
   bool is_failed = false;
@@ -162,6 +163,9 @@ void configure_stream(const std::shared_ptr<LwipTcpStream::Impl>& stream) {
   tcp_sent(stream->pcb, stream_sent);
   tcp_err(stream->pcb, stream_error);
   tcp_poll(stream->pcb, stream_poll, 2);
+  // Without this, a small message waits until the one before it is acknowledged, which can
+  // take a quarter of a second. Upstream does not wait either.
+  tcp_nagle_disable(stream->pcb);
   // A peer that vanishes sends no FIN. After two quiet hours lwIP probes it, and
   // drops the connection if nothing answers for about eleven minutes.
   ip_set_option(stream->pcb, SOF_KEEPALIVE);
@@ -201,6 +205,7 @@ err_t listener_accept(void* arg, tcp_pcb* new_pcb, err_t err) {
   stream->local_address = from_lwip(*ip_2_ip6(&new_pcb->local_ip));
   stream->local_port = new_pcb->local_port;
   stream->remote_address = from_lwip(*ip_2_ip6(&new_pcb->remote_ip));
+  stream->remote_port = new_pcb->remote_port;
   stream->is_connected = true;
   configure_stream(stream);
   listener->accepted.push_back(std::move(stream));
@@ -310,6 +315,7 @@ std::size_t LwipTcpStream::buffered() const noexcept { return impl_->received.si
 const Ip6Address& LwipTcpStream::local_address() const noexcept { return impl_->local_address; }
 std::uint16_t LwipTcpStream::local_port() const noexcept { return impl_->local_port; }
 const Ip6Address& LwipTcpStream::remote_address() const noexcept { return impl_->remote_address; }
+std::uint16_t LwipTcpStream::remote_port() const noexcept { return impl_->remote_port; }
 
 std::size_t LwipTcpStream::write(std::span<const std::uint8_t> data) {
   if (impl_->pcb == nullptr || !impl_->is_connected || impl_->write_closed) return 0U;
@@ -341,6 +347,14 @@ void LwipTcpStream::shutdown_write() {
   const auto err = tcp_shutdown(impl_->pcb, 0, 1);
   if (err != ERR_OK) throw std::runtime_error("tcp_shutdown: " + lwip_error(err));
   impl_->write_closed = true;
+}
+
+bool LwipTcpStream::output_delivered() const noexcept {
+  if (impl_->pcb == nullptr) return true;  // There is nobody to deliver to any more.
+  if (!impl_->write_closed) return false;
+  // Once both directions have finished, lwIP completes the exchange by itself, and may
+  // release the pcb without telling us.
+  return impl_->is_eof || impl_->pcb->state == FIN_WAIT_2;
 }
 
 void LwipTcpStream::close() {

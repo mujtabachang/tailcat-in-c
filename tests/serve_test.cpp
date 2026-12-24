@@ -155,7 +155,10 @@ void test_errors() {
   for (const auto* argument : {"run/a.sock", "", "80,", "http", "80-", "-80", "80/sctp", "+80"}) {
     fails(argument, "is not a port");
   }
-  fails("exec", "not supported yet");
+  fails("perf,5201", "used by the perf service");
+  fails("5000-5300,perf", "used by the perf service");
+  fails("perf,5201/udp", "used by the perf service");
+  fails("exec,/a.sock", "exec service");
   fails("exit-node,/a.sock", "exit-node service");
   fails("53:/run/a.sock,1-300/udp", "more than 256 UDP ports");
   fails("53:dns.example:53/udp", "numeric address");
@@ -437,6 +440,14 @@ void test_unix_sockets() {
       (void)closesocket(client);
     }
   });
+
+  // If a check fails, the service still waits for a connection.
+  struct Release {
+    std::thread& thread;
+    ~Release() {
+      if (thread.joinable()) thread.detach();
+    }
+  } release{service};
 
   const auto spec = parse({"81:unix:" + path, "unix:" + path});
   tailcat::check_socket_target(spec.tcp_target(81U));

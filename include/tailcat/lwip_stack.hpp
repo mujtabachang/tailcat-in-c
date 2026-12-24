@@ -32,12 +32,16 @@ class LwipTcpStream {
   const Ip6Address& local_address() const noexcept;
   std::uint16_t local_port() const noexcept;
   const Ip6Address& remote_address() const noexcept;
+  std::uint16_t remote_port() const noexcept;
 
   // Queue up to the currently available TCP send-buffer capacity. Returns the
   // number accepted by lwIP; callers can retry the remainder after poll().
   std::size_t write(std::span<const std::uint8_t> data);
   std::vector<std::uint8_t> read_available(std::size_t max_bytes = static_cast<std::size_t>(-1));
   void shutdown_write();
+  // Whether the other side has everything that was written, and knows since
+  // shutdown_write() that nothing follows. Closing cannot take anything away then.
+  bool output_delivered() const noexcept;
   void close();
 
  private:

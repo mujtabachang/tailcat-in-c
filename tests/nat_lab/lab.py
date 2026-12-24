@@ -20,11 +20,13 @@ network namespaces. Nothing reaches the real network.
   exit       like nat, and the server is an exit node: the client uses it to reach a
              third computer in the network of the server
   options    like nat, with the options of ping, serve, genkey and forward
+  services   like nat, with servers that run commands, and the ways to use a proxy
+  perf       like nat, with tests of the throughput
 
 Environment: TAILCAT_CPP, TAILCAT_GO and LAB_RELAY (relay.go) name the programs.
 LOGS=1 always prints the logs.
 """
-import concurrent.futures, json, os, re, subprocess, sys, tempfile, time
+import concurrent.futures, json, os, re, signal, subprocess, sys, tempfile, time
 
 ALL = """
 cpp cpp open
@@ -50,6 +52,12 @@ go cpp exit
 cpp cpp options
 cpp go options
 go cpp options
+cpp cpp services
+cpp go services
+go cpp services
+cpp cpp perf
+cpp go perf
+go cpp perf
 """
 
 
@@ -117,15 +125,128 @@ def run(name, *args, data='', seconds=30, relay_list=True):
         return subprocess.CompletedProcess(args, 'timeout', str(e.stdout), str(e.stderr))
 
 
+checks, bad = [], []
+
+
+def check(what, ok, shown=''):
+    if not ok:
+        bad.append(f'{what}: {shown}')
+    checks.append(what)
+
+
+def report():
+    print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
+    return not bad
+
+
+def try_services():
+    client_key = f'{W}/client.json'
+    public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
+    me = f'--key={client_key}'
+
+    def serve(name, *args):
+        p = start(S, name, BIN[srv], '--key=new', 'serve', *args)
+        return p, find(name, r'(tc[\w-]{40,})')
+
+    # The command answers a client that has not finished, and ends before it.
+    _, address = serve('exec', '--log', '9000', '--', 'sh', '-c',
+                       'read line; echo "$line"; env | grep ^TAILCAT_.*_ | sort')
+    r = run(C, BIN[cli], me, address, '1234', data='hi\n' + 'x' * 1_000_000)
+    lines = dict(line.split('=', 1) for line in r.stdout.split('\n')[1:-1])
+    check('exec', r.stdout.startswith('hi\n') and lines.get('TAILCAT_PEER_KEY') == public and
+          lines.get('TAILCAT_LOCAL_ADDR', '').endswith(']:1234') and 'TAILCAT_REMOTE_ADDR' in lines, r)
+    r = run(C, BIN[cli], me, address, '9000', data='ehi')
+    check('a served port next to exec', r.stdout == 'hi', r)
+    check('log of exec', re.search(rf'\[conn\] close peer={public} proto=tcp port=1234 service=exec', read('exec')), read('exec')[-900:])
+    data = ''.join(chr(65 + i * 31 % 58) for i in range(3_000_000))
+    server, address = serve('cat', 'exec', '--', 'cat')
+    r = run(C, BIN[cli], me, address, '1', data=data)
+    check('3 MB through exec', r.returncode == 0 and r.stdout == data, r.returncode)
+
+    # SSH sessions that run one command only.
+    _, address = serve('ssh', 'no-auth-ssh', '--', 'sh', '-c', 'cat; echo "cmd=$SSH_ORIGINAL_COMMAND $TAILCAT_PEER_KEY"; exit 7')
+    r = run(C, BIN[cli], me, 'ssh', address, 'echo', 'hi', data='line\n')
+    check('ssh -- command', r.stdout == f'line\ncmd=echo hi {public}\n' and r.returncode == 7, r)
+    if cli == 'cpp':
+        r = run(C, BIN[cli], me, 'ls', address)
+        check('no files next to it', r.returncode == 1 and not r.stdout, r)
+
+    # One proxy, which reaches several servers by their addresses.
+    one = serve('one', '--', 'sh', '-c', 'cat; echo " one"')[1]
+    two = serve('two', '--', 'sh', '-c', 'cat; echo " two"')[1]
+    ask = [sys.executable, '-c', PROXY_USER]
+    code = 7 if cli == 'cpp' else 1  # The Go program does not pass on the code of the command.
+    r = run(C, BIN[cli], me, 'socks', one, *ask, 'server.tailcat', two, one, two, 'server.tailcat')
+    check('socks ADDRESS COMMAND', r.stdout == 'hi one\nhi two\nhi one\nhi two\nhi one\n' and r.returncode == code, r)
+    r = run(C, BIN[cli], me, 'socks', *ask, two, one, 'server.tailcat', '127.0.0.1')
+    check('socks COMMAND', r.stdout == 'hi two\nhi one\nrefused\nrefused\n' and r.returncode == code, r)
+    return report()
+
+
+def try_perf():
+    """Checks that both sides counted the same. How fast it is says nothing here."""
+    start(S, 'server', BIN[srv], '--key=new', 'serve', '--log', 'perf')
+    address = find('server', r'(tc[\w-]{40,})')
+    me = '--key=new'
+    size, rate = r' +\S+ [KMG]?B', r' +\S+ [KMG]?bit/s'
+
+    r = run(C, BIN[cli], me, 'perf', '--time=1s', '--interval=250ms', address)
+    lines = r.stdout.split('\n')
+    check('TCP', r.returncode == 0 and '# path: direct via 203.' in r.stderr and
+          lines[0] == 'TCP, client -> server, 1 stream, 1s' and
+          re.search(rf'^\[ +0\.\ds\]  sent{size}{rate}', r.stdout, re.M) and
+          re.search(rf'^sent{size} in +1\.\ds{rate}$', r.stdout, re.M) and
+          re.search(rf'^received{size} in +\S+s{rate}$', r.stdout, re.M) and
+          re.search(r'^rtt under load  min \S+  avg \S+  max \S+  \(\d+ samples\)$', r.stdout, re.M), r)
+
+    def counts(what, *args):
+        r = run(C, BIN[cli], me, '--json', 'perf', *args, address)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return check(what, False, r) or {}
+
+    got = counts('UDP', '--udp', '--reverse', '--parallel=2', '--bitrate=4M', '--time=1s')
+    sent, received = got.get('serverSent', {}), got.get('clientReceived', {})
+    check('UDP', 600 < sent.get('datagrams', 0) < 1000 and sent['datagrams'] * 1232 == sent['bytes'] and
+          0 <= sent['datagrams'] - received['datagrams'] < 40 and received['jitter'] < 20_000_000 and
+          got['path']['direct'] and got['rtt']['count'] > 1 and 'clientSent' not in got, got)
+    got = counts('UDP in both directions', '--udp', '--bidir', '--bitrate=20M', '--time=1s')
+    for sent, received in (('clientSent', 'serverReceived'), ('serverSent', 'clientReceived')):
+        sent, received = (got.get(name, {}).get('datagrams', 0) for name in (sent, received))
+        check('UDP in both directions', sent > 1000 and received > sent * .8, got)
+    got = counts('both directions', '--bidir', '--parallel=8', '--bytes=1M', '--interval=0')
+    check('both directions', {got.get(name, {}).get('bytes') for name in
+          ('clientSent', 'serverReceived', 'serverSent', 'clientReceived')} == {8_000_000}, got)
+
+    # Only one at a time. A client that is stopped makes room for the next.
+    p = start(C, 'first', BIN[cli], me, 'perf', '--time=60s', address)
+    find('first', r'(rtt)')
+    r = run(C, BIN[cli], me, 'perf', address)
+    check('a second test', r.returncode == 1 and 'busy with another test' in r.stderr, r)
+    p.send_signal(signal.SIGINT)
+    p.wait()
+    # The Go client needs two seconds on GitHub's computers before it says anything.
+    relayed = ['env', 'TS_DEBUG_NEVER_DIRECT_UDP=true', BIN[cli], me, 'perf', '--time=1s', '--timeout=8s']
+    r = run(C, *relayed, address)
+    check('no relay unasked', r.returncode == 1 and 'no direct path to the server' in r.stderr, r)
+    for _ in range(3):  # The Go client's goodbye can get lost. The server then waits a little.
+        r = run(C, *relayed, '--via-derp', address)
+        if 'busy' not in r.stderr:
+            break
+    check('--via-derp', r.returncode == 0 and '# path: relayed via DERP(' in r.stderr and 'rtt under' in r.stdout, r)
+
+    log = read('server')
+    for what, rx in (('TCP', r'# perf test from \[fd7a\S+\]:\d+: TCP client -> server \S+ [KMG]?bit/s'),
+                     ('UDP', r'UDP server -> client \S+ [KMG]?bit/s \([\d.]+% lost\)'),
+                     ('connections', r'\[conn\] close peer=nodekey:\w+ proto=tcp port=5201 service=perf'),
+                     ('flows', r'\[conn\] close peer=nodekey:\w+ proto=udp port=5201 service=perf')):
+        check(f'log of {what}', re.search(rx, log), log[-2500:])
+    return report()
+
+
 def try_options():
     """Both programs also use a key and an address that the other one made."""
-    bad = []
-
-    def check(what, ok, shown=''):
-        if not ok:
-            bad.append(f'{what}: {shown}')
-        checks.append(what)
-    checks = []
     client_key, server_key = f'{W}/client.json', f'{W}/server.json'
     public = run(C, BIN[cli], 'genkey', '--client', f'--key={client_key}').stdout.strip()
     check('genkey --client', re.fullmatch('nodekey:[0-9a-f]{64}', public), public)
@@ -182,8 +303,7 @@ def try_options():
         check('ssh command without input', r.stdout == 'end\n', r)
         r = run(C, BIN[cli], 'ssh', address, 'yes | head -1; echo end')
         check('ssh after it', ssh.poll() is None and r.stdout == 'y\nend\n' and 'roken pipe' not in r.stderr, r)
-    print(f'{"FAIL" if bad else "ok  "} {tag}: {len(checks) - len(bad)} of {len(checks)} checks', *bad, sep='\n     ' if bad else '', flush=True)
-    return not bad
+    return report()
 
 
 def read(log):
@@ -236,6 +356,19 @@ def nat(name, public, lan, hard=False):
     ns(name, 'iptables', '-A', 'INPUT', '-i', wan, '-m', 'conntrack', '--ctstate', 'NEW', '-j', 'DROP')
 
 
+# Asks each host of its arguments through the proxy in its environment.
+PROXY_USER = '''
+import os, re, socket, sys
+host, port = re.fullmatch(r"socks5h://(.+):([0-9]+)", os.environ["all_proxy"]).groups()
+for name in sys.argv[1:]:
+    c = socket.create_connection((host, int(port)), 30); c.sendall(bytes([5, 1, 0])); assert c.recv(2) == bytes([5, 0])
+    c.sendall(bytes([5, 1, 0, 3, len(name)]) + name.encode() + bytes([0, 80]))
+    if (c.recv(300) + b"xx")[1] != 0: print("refused"); continue
+    c.sendall(b"hi"); c.shutdown(socket.SHUT_WR); got = b""
+    while d := c.recv(999): got += d
+    print(got.decode(), end="")
+sys.stdout.flush(); sys.exit(7)
+'''
 SERVICE = '''
 import socket, threading
 l = socket.create_server(("127.0.0.1", 9000))
@@ -422,6 +555,10 @@ try:
     time.sleep(.5)
     if scenario == 'options':
         sys.exit(not try_options())
+    if scenario == 'perf':
+        sys.exit(not try_perf())
+    if scenario == 'services':
+        sys.exit(not try_services())
     start(S, 'server', BIN[srv], '--key=new', '--verbose', 'serve', 'exit-node' if scenario == 'exit' else '9000')
     address = find('server', r'(tc[\w-]{40,})')
     if scenario == 'exit':

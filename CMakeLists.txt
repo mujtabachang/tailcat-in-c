@@ -178,8 +178,13 @@ add_library(tailcat_core STATIC
   src/address_resolver.cpp
   src/bounded_io.cpp
   src/cli.cpp
+  src/command_process.cpp
   src/duration.cpp
   src/embedded_ssh.cpp
+  src/exec_service.cpp
+  src/perf.cpp
+  src/perf_command.cpp
+  src/server_ping.cpp
   src/exit_node.cpp
   src/extra_commands.cpp
   src/forward_command.cpp
@@ -222,6 +227,7 @@ add_library(tailcat_core STATIC
   src/sftp_server.cpp
   src/socket_bridge.cpp
   src/stun.cpp
+  src/client_network.cpp
   src/client_session.cpp
   src/ls_command.cpp)
 target_include_directories(tailcat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -342,6 +348,21 @@ if(TAILCAT_BUILD_TESTS)
     target_link_libraries(tailcat_serve_tests PRIVATE tailcat_core Threads::Threads)
     add_test(NAME tailcat_serve COMMAND tailcat_serve_tests)
     set_tests_properties(tailcat_serve PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_client_network_tests tests/client_network_test.cpp)
+    target_link_libraries(tailcat_client_network_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_client_network COMMAND tailcat_client_network_tests)
+    set_tests_properties(tailcat_client_network PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_perf_tests tests/perf_test.cpp)
+    target_link_libraries(tailcat_perf_tests PRIVATE tailcat_core)
+    add_test(NAME tailcat_perf COMMAND tailcat_perf_tests)
+    set_tests_properties(tailcat_perf PROPERTIES TIMEOUT 60)
+
+    add_executable(tailcat_exec_tests tests/exec_test.cpp)
+    target_link_libraries(tailcat_exec_tests PRIVATE tailcat_core Threads::Threads)
+    add_test(NAME tailcat_exec COMMAND tailcat_exec_tests)
+    set_tests_properties(tailcat_exec PROPERTIES TIMEOUT 120)
 
     add_executable(tailcat_exit_node_tests tests/exit_node_test.cpp)
     target_link_libraries(tailcat_exit_node_tests PRIVATE tailcat_core Threads::Threads)

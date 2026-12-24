@@ -118,11 +118,11 @@ std::optional<std::vector<std::uint8_t>> WireGuardDerpPeer::pump_for(
   send_all(wireguard_.poll());
   const auto deadline = Clock::now() + timeout;
   for (;;) {
-    const auto remaining = remaining_ms(deadline);
-    if (remaining.count() == 0) return std::nullopt;
+    // Without time to wait, this still takes what is already here.
     std::optional<std::vector<std::uint8_t>> plaintext;
-    if (!receive_one_for(remaining, plaintext)) return std::nullopt;
+    const bool received = receive_one_for(remaining_ms(deadline), plaintext);
     if (plaintext) return plaintext;
+    if (!received || Clock::now() >= deadline) return std::nullopt;
   }
 }
 

@@ -87,9 +87,21 @@ class Proxy {
         stack_(kAddress, [this](Bytes packet) { packets_.push_back(std::move(packet)); }),
         served_(std::map<std::uint16_t, tailcat::HostTarget>{
             {port(0), {"127.0.0.1", port(0), {}}}, {port(1), {"127.0.0.1", port(1), {}}}}),
-        relay_(kAddress, "tcADDRESS", limits) {
+        relay_(kAddress, "tcADDRESS", limits,
+               [this](const tailcat::ConnInfo&) -> tailcat::SocksUdpRelay::Pending {
+                 if (!others) throw std::runtime_error("no other servers");
+                 return [this]() -> std::optional<tailcat::Ip6Address> {
+                   if (others > 0) return kAddress;
+                   if (++others == 0) throw std::runtime_error("cannot connect");
+                   return std::nullopt;
+                 };
+               }) {
     stack_.accept_all_destinations();
   }
+
+  // Other servers: 0 for none, 1 for this one under another name, less for one that
+  // fails after so many questions.
+  int others = 0;
 
   std::uint16_t port(std::size_t service) const { return services_.at(service)->port(); }
   tailcat::SocksUdpRelay& relay() { return relay_; }
@@ -222,10 +234,23 @@ void test_exit_node() {
   require(proxy.ask(*program, name + bytes("y")) == name + bytes("service 0: y"),
           "no second answer from a host name");
   require(proxy.relay().flow_count() == 3U, "expected one flow for each target");
-  require(!tailcat::is_other_tailcat_address("tcp.example") &&
-              !tailcat::is_other_tailcat_address("tcwhatever") &&
-              tailcat::is_other_tailcat_address(other_server()),
+  require(!tailcat::parse_socks_tailcat_address("tcp.example") &&
+              !tailcat::parse_socks_tailcat_address("tcwhatever") &&
+              tailcat::parse_socks_tailcat_address(other_server()),
           "other tailcat addresses");
+}
+
+void test_other_servers() {
+  Proxy proxy;
+  const auto client = proxy.associate();
+  const auto program = client->program();
+  const auto head = header(other_server(), proxy.port(1));
+  proxy.others = -3;
+  require(!proxy.ask(*program, head + bytes("x"), 50ms), "an answer from a failed server");
+  require(proxy.relay().flow_count() == 0U, "a flow for a failed server");
+  proxy.others = 1;
+  require(proxy.ask(*program, head + bytes("x")) == head + bytes("service 1: x"),
+          "no answer from another server");
 }
 
 void test_bad_datagrams_are_dropped() {
@@ -330,6 +355,7 @@ int main() {
       {"names", test_names},
       {"answers name their target", test_answers_name_their_target},
       {"exit node", test_exit_node},
+      {"other servers", test_other_servers},
       {"bad datagrams are dropped", test_bad_datagrams_are_dropped},
       {"only the client may send", test_only_the_client_may_send},
       {"TCP connection ends association", test_tcp_connection_ends_association},

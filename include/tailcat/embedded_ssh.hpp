@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include "tailcat/command_process.hpp"
 #include "tailcat/data_plane.hpp"
 #include "tailcat/sftp_server.hpp"
 
@@ -26,6 +27,13 @@ struct EmbeddedSshOptions {
   // Whether clients may run a shell or commands. SFTP is then available with
   // the same access, unless `files` restricts it.
   bool allow_shell = true;
+
+  // If not empty, sessions run this instead of a shell or what the client asks for, and
+  // there is no SFTP. The first element is the path of the program.
+  std::vector<std::string> only_command;
+
+  // Variables for the processes of a connection, on top of those the client may set.
+  std::function<CommandEnvironment(const LwipTcpStream&)> environment;
 
   // Serves SFTP from this directory only.
   std::optional<FileService> files;

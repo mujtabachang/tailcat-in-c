@@ -11,8 +11,8 @@
 #include "tailcat/derp_map.hpp"
 #include "tailcat/direct_transport.hpp"
 #include "tailcat/duration.hpp"
-#include "tailcat/host_udp.hpp"
 #include "tailcat/protocol.hpp"
+#include "tailcat/server_ping.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,16 +27,6 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-
-void receive_until(TailcatClientDataPlane& data, Clock::time_point end) {
-  const auto left = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now());
-  (void)data.pump_for(std::clamp<std::chrono::milliseconds>(left, 0ms, 20ms));
-}
-
-std::string text_of(std::chrono::microseconds delay) {
-  constexpr std::int64_t step = 10;
-  return duration_text(std::chrono::microseconds((delay.count() + step / 2) / step * step));
-}
 
 }  // namespace
 
@@ -71,10 +61,6 @@ int run_ping_command(const std::vector<std::string>& args, bool verbose,
     }
     std::cerr << "# DERP relay " << node.host_name << '\n';
   }
-  const auto relay_text =
-      "DERP(" +
-      (region.region_code.empty() ? std::to_string(region.region_id) : region.region_code) + ")";
-
   const auto identity = runtime_identity(key_name);
   DerpHttpClient derp(node, identity, "tailcat");
   derp.connect();
@@ -88,18 +74,11 @@ int run_ping_command(const std::vector<std::string>& args, bool verbose,
 
   for (;;) {
     const auto start = Clock::now();
-    data.nudge();
-    paths.start_ping(server);
-    auto answer = paths.take_ping_answer();
-    while (!answer && Clock::now() < std::min(deadline, start + 1s)) {
-      receive_until(data, std::min(deadline, start + 1s));
-      answer = paths.take_ping_answer();
-    }
+    auto answer = ping_server(data, paths, server, std::min(deadline, start + 1s));
     if (!answer && greeting) answer = {std::nullopt, *greeting};
     greeting.reset();
     if (answer) {
-      std::cout << "pong in " << text_of(answer->delay) << " via "
-                << (answer->endpoint ? host_udp_endpoint_text(*answer->endpoint) : relay_text)
+      std::cout << "pong in " << delay_text(answer->delay) << " via " << path_text(*answer, region)
                 << std::endl;
       if (answer->endpoint || !until_direct) return 0;
     }
@@ -108,7 +87,7 @@ int run_ping_command(const std::vector<std::string>& args, bool verbose,
                                                   duration_text(timeout)
                                             : "no answer after " + duration_text(timeout));
     }
-    while (Clock::now() < start + 1s) receive_until(data, start + 1s);
+    run_until(data, start + 1s);
   }
 }
 

@@ -14,6 +14,7 @@
 #include "tailcat/exit_node.hpp"
 #include "tailcat/extra_commands.hpp"
 #include "tailcat/forward_command.hpp"
+#include "tailcat/perf_command.hpp"
 #include "tailcat/ping_command.hpp"
 #include "tailcat/platform.hpp"
 #include "tailcat/protocol.hpp"
@@ -268,9 +269,13 @@ std::string usage() {
       << "  tailcat <tc-address|dns-name> [PORT|IP:PORT]\n"
       << "                                             Connect to a peer, or to IP through an\n"
       << "                                             exit node\n"
-      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|exit-node|all|PORTS|\n"
-      << "                PORT:TARGET|SOCKET)...       Serve SSH, files, local ports, and/or the\n"
-      << "                                             whole network of this computer\n"
+      << "  tailcat serve [serve-options] (ssh|no-auth-ssh|files|exit-node|perf|all|PORTS|\n"
+      << "                PORT:TARGET|SOCKET)...       Serve SSH, files, local ports, the whole\n"
+      << "                                             network of this computer, and/or perf\n"
+      << "  tailcat serve [serve-options] [PORTS]... -- COMMAND [ARGUMENTS]\n"
+      << "                                             Run COMMAND for each connection to any\n"
+      << "                                             other port; with ssh or no-auth-ssh, let\n"
+      << "                                             SSH sessions run nothing but COMMAND\n"
       << "  tailcat ssh [-p PORT|IP|IP:PORT] [-i FILE] [user@]<tc-address> [command ...]\n"
       << "                                             Run system OpenSSH through Tailcat\n"
       << "  tailcat cp [scp options] SOURCE DEST      Copy with system scp through Tailcat\n"
@@ -288,9 +293,15 @@ std::string usage() {
       << "                                             Receive files into a write-only drop box\n"
       << "  tailcat ls [-l] <tc-address|dns-name>[:PATH]\n"
       << "                                             List files on a server\n"
-      << "  tailcat socks ...                         Run a SOCKS proxy\n"
+      << "  tailcat socks [--listen=ADDRESS] [<tc-address|dns-name>] [COMMAND [ARGUMENTS]]\n"
+      << "                                             Run a SOCKS5 proxy to one server or, with\n"
+      << "                                             their addresses as hostnames, to any; with\n"
+      << "                                             COMMAND, only for that command\n"
       << "  tailcat ping [--until-direct] [--timeout=10s] <tc-address|dns-name>\n"
       << "                                             Measure the way to a server\n"
+      << "  tailcat perf [perf-options] <tc-address|dns-name>\n"
+      << "                                             Measure the throughput to a server that runs\n"
+      << "                                             \"tailcat serve perf\", over a direct path\n"
       << "  tailcat parse <tc-address>                Decode a tailcat address\n\n"
       << "Served ports, also as lists such as 80,443:\n"
       << "  8080, 8000-8010, all         TCP ports of this computer; add /udp for UDP\n"
@@ -308,6 +319,17 @@ std::string usage() {
       << "                               so that clients need no relay list\n"
       << "  --qr                         Also show the address as a QR code\n"
       << "  --log                        Log each client and connection to standard error\n\n"
+      << "Perf options:\n"
+      << "  --udp                        Test UDP instead of TCP\n"
+      << "  --reverse, --bidir           Let the server send, or both at once\n"
+      << "  --time=10s, --bytes=N        How long to send, or how much per stream; N as in 1.5G\n"
+      << "  --bitrate=N                  Bits per second per stream (1M for UDP, no limit for TCP);\n"
+      << "                               0 is as fast as possible\n"
+      << "  --parallel=1                 How many streams\n"
+      << "  --length=N                   Bytes per TCP write (128 KiB) or UDP datagram (1232)\n"
+      << "  --interval=1s                How often to show the progress; 0 is never\n"
+      << "  --timeout=10s                How long to look for a direct path\n"
+      << "  --via-derp                   Also test through a relay, if it is your own\n\n"
       << "Options:\n"
       << "  -h, --help       Show this help\n"
       << "  -V, --version    Show version\n"
@@ -315,7 +337,8 @@ std::string usage() {
       << "  --key=NAME       Load $CONFIG/tailcat/keys/NAME.private.json\n"
       << "  --key=PATH       Load an explicit persisted Tailcat identity\n"
       << "  --key=new        Force an ephemeral identity\n"
-      << "  --json           As a server, write the address to standard output as JSON\n"
+      << "  --json           As a server, write the address to standard output as JSON; with perf,\n"
+      << "                   the results\n"
       << "  --derpmap-url=URL\n"
       << "                   Use another relay list, as with TAILCAT_DERPMAP_URL\n";
   return out.str();
@@ -342,6 +365,9 @@ int run(const CommandLine& cli) {
   }
   if (cli.command == "parse") return run_parse(cli.args);
   if (cli.command == "ping") return run_ping_command(cli.args, cli.verbose, cli.key_path);
+  if (cli.command == "perf") {
+    return run_perf_command(cli.args, cli.verbose, cli.json, cli.key_path);
+  }
   if (cli.command == "forward") {
     return run_forward_command(cli.args, cli.verbose, cli.key_path);
   }

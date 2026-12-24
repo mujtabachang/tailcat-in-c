@@ -20,13 +20,14 @@ The compatibility target is upstream Tailcat's `tc...` protocol. Compatibility i
 | C++↔C++ transport | ✅ | Live two-runner GitHub Actions interoperability test |
 | Upstream Go interoperability | ✅ | Live Go client→C++ server and C++ client→Go server tests against a pinned upstream revision |
 | Pipe/listen/connect | ✅ | Binary-safe stdin/stdout transport |
-| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; upstream's `exec` and `perf` services and its experimental `--hybrid` option remain |
+| `serve`, `forward`, `browse` | 🟡 | Ports, ranges, `all`, mappings to other hosts, Unix sockets, and local forwarding, for TCP and UDP; `serve -- COMMAND` runs a command for each connection; upstream's experimental `--hybrid` option remains |
 | `ping`, `parse`, `resolve` | ✅ | Native implementations; `ping --until-direct` waits for a direct path |
+| `perf` | ✅ | Throughput and latency over TCP and UDP, in both directions; compatible with upstream both ways |
 | DNS `tailcat=` TXT names | 🟡 | Native TXT resolution and anti-leak address classification; upstream SSH public-name safety probing is still incomplete |
 | Userspace UDP | ✅ | `serve PORT/udp` and `forward PORT/udp`; also reachable from upstream clients |
-| SOCKS5 | 🟡 | TCP CONNECT and UDP ASSOCIATE to a fixed Tailcat server and, if it is an exit node, to other hosts; other `tc...` addresses remain |
+| SOCKS5 | ✅ | TCP CONNECT and UDP ASSOCIATE to one Tailcat server and, if it is an exit node, to other hosts, and to any number of servers by their `tc...` addresses; can run a single command with the proxy |
 | SSH client | ✅ | System OpenSSH using Tailcat as `ProxyCommand` |
-| Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, SFTP, Unix PTY/window resize; Windows ConPTY remains |
+| Embedded SSH server | 🟡 | In-process libssh server, persistent Ed25519 host key, public-key auth, `no-auth-ssh`, shell/exec, sessions limited to one command, SFTP, Unix PTY/window resize; Windows ConPTY remains |
 | `cp` | ✅ | System `scp` over SFTP through Tailcat |
 | `files`, `recv`, `ls` | ✅ | Rooted SFTP service with read-only, read-write, and write-only drop-box modes; native SFTP listing |
 | Exit-node forwarding | ✅ | `serve exit-node` for TCP and UDP to IPv4 and IPv6 addresses, used through `socks`, `forward`, `ssh -p` and the pipe client; compatible with upstream both ways |
@@ -63,6 +64,14 @@ tailcat serve no-auth-ssh
 ```
 
 This deliberately skips a second SSH public-key check. Anyone who can establish the Tailcat session can receive a shell, so keep the address secret and preferably combine it with `--allow`.
+
+### One command only
+
+With a command after `--`, SSH sessions run that and nothing else: no shell, no other command and no SFTP. The command finds what the client asked for in `SSH_ORIGINAL_COMMAND`, as with OpenSSH's `ForceCommand`:
+
+```sh
+tailcat serve --ssh-authorized-keys=alice@github ssh -- /usr/local/bin/backup-shell
+```
 
 ### Client
 
@@ -153,6 +162,15 @@ tailcat --json serve 8080            # {"listenAddr":"tc..."} on standard output
 
 `--log` names clients by their public key, in the form that `--allow` takes. Clients of a `--full-address` server need no list of relays, so they connect a little faster.
 
+Run a command for each connection, with the connection as its input and output, as `inetd` does:
+
+```sh
+tailcat serve -- cat                       # on every port
+tailcat serve 8080 -- ./status.sh          # on every port but 8080
+```
+
+The command runs directly, without a shell, and with your rights. Anyone who has the address can start it unless you limit the clients with `--allow`. It finds the client in the variables `TAILCAT_PEER_KEY`, `TAILCAT_REMOTE_ADDR` and `TAILCAT_LOCAL_ADDR`; the key is already verified. At most 256 commands run at once.
+
 Connect or forward locally:
 
 ```sh
@@ -171,6 +189,14 @@ tailcat socks --listen=1080 tc...
 curl --proxy socks5h://127.0.0.1:1080 http://server.tailcat:8080/
 ```
 
+The addresses of other servers work as host names in the same proxy, also without a server of its own. With a command, the proxy runs only as long as that does, and the command finds it in the variable `all_proxy`, which `curl`, `git` and others use:
+
+```sh
+tailcat socks --listen=1080                # http://tc...:8080/ reaches that server
+tailcat socks tc... curl http://server.tailcat:8080/
+tailcat socks curl http://tc...:8080/
+```
+
 Open a remote HTTP service:
 
 ```sh
@@ -184,6 +210,18 @@ See how a server can be reached, or wait until there is a direct path to it:
 tailcat ping tc...
 tailcat ping --until-direct --timeout=30s tc...
 ```
+
+Measure how fast the way to a server is, in the style of `iperf`:
+
+```sh
+tailcat serve perf                          # on the server
+tailcat perf tc...                          # from the client to the server
+tailcat perf --reverse --time=30s tc...     # the other way; --bidir for both at once
+tailcat perf --udp --bitrate=50M tc...      # with lost and reordered datagrams
+tailcat --json perf --parallel=4 --bytes=1G tc...
+```
+
+A test needs a direct path, because one through a relay measures the relay and slows down everyone else who uses it. `--via-derp` allows a relay of your own; Tailscale's shared relays are always refused. A server takes part in one test at a time, on TCP and UDP port 5201.
 
 ## Keys
 

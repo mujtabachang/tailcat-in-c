@@ -3,17 +3,15 @@
 
 #include "tailcat/socks_command.hpp"
 
-#include "tailcat/crypto.hpp"
-#include "tailcat/data_plane.hpp"
-#include "tailcat/derp_http.hpp"
-#include "tailcat/derp_map.hpp"
-#include "tailcat/derp_reconnect.hpp"
-#include "tailcat/direct_transport.hpp"
+#include "tailcat/address_resolver.hpp"
+#include "tailcat/arguments.hpp"
+#include "tailcat/client_network.hpp"
+#include "tailcat/client_session.hpp"
+#include "tailcat/command_process.hpp"
 #include "tailcat/exit_node.hpp"
 #include "tailcat/host_relay.hpp"
 #include "tailcat/host_tcp.hpp"
 #include "tailcat/protocol.hpp"
-#include "tailcat/saved_key.hpp"
 #include "tailcat/socks_udp.hpp"
 
 #include <algorithm>
@@ -39,6 +37,9 @@ namespace {
 
 using namespace std::chrono_literals;
 
+// From the client's request to a connection.
+constexpr auto kDialTimeout = 15s;
+
 std::uint16_t parse_port(std::string_view text, bool allow_zero) {
   if (text.empty()) throw std::invalid_argument("empty SOCKS listen port");
   std::size_t consumed = 0U;
@@ -54,30 +55,6 @@ bool decimal_only(std::string_view value) {
          std::all_of(value.begin(), value.end(), [](unsigned char c) {
            return std::isdigit(c) != 0;
          });
-}
-
-NodeKeyPair client_identity(std::string_view key_name) {
-  if (key_name == "new") return generate_node_key();
-  if (!key_name.empty()) return load_saved_tailcat_key(std::string(key_name)).identity;
-  if (saved_tailcat_key_exists("client-default")) {
-    return load_saved_tailcat_key("client-default").identity;
-  }
-  return generate_node_key();
-}
-
-DerpRegion resolve_region(const ConnInfo& info) {
-  if (!info.regions.empty()) {
-    if (info.region_id != 0) {
-      for (const auto& region : info.regions) {
-        if (region.region_id == info.region_id) return region;
-      }
-    }
-    return info.regions.front();
-  }
-  if (info.region_id == 0) {
-    throw std::runtime_error("tailcat address contains no DERP region");
-  }
-  return region_by_id(fetch_derp_map(), info.region_id);
 }
 
 std::vector<std::uint8_t> read_exact(const std::shared_ptr<HostTcpStream>& stream,
@@ -100,11 +77,21 @@ void socks_reply(const std::shared_ptr<HostTcpStream>& stream, std::uint8_t code
 
 class SocksProxy {
  public:
-  SocksProxy(TailcatClientDataPlane& data, std::string bind_host,
-             std::uint16_t bind_port, std::string server_address)
-      : data_(data),
+  using ServerPointer = std::shared_ptr<const ClientNetwork::Server>;
+
+  // Without a server, clients can reach only servers that they name by address.
+  SocksProxy(ClientNetwork& network, ServerPointer server, std::string server_address,
+             std::string bind_host, std::uint16_t bind_port, bool verbose)
+      : network_(network),
+        server_(std::move(server)),
         server_address_(std::move(server_address)),
-        udp_(data.server_address(), server_address_),
+        verbose_(verbose),
+        udp_(server_ ? std::optional(server_->address()) : std::nullopt, server_address_, {},
+             [&network](const ConnInfo& info) -> SocksUdpRelay::Pending {
+               return [other = network.connect(info)] {
+                 return other->ready() ? std::optional(other->address()) : std::nullopt;
+               };
+             }),
         listener_(std::make_shared<HostTcpListener>(
             HostTcpListener::listen(bind_host, bind_port))),
         accepted_(std::make_shared<AcceptedQueue>()),
@@ -141,7 +128,7 @@ class SocksProxy {
     for (auto& connection : connections_) {
       connection.relay.reset();
       connection.host->close();
-      connection.tunnel->close();
+      if (connection.tunnel) connection.tunnel->close();
     }
   }
 
@@ -169,7 +156,8 @@ class SocksProxy {
 
   struct HandshakeResult {
     std::shared_ptr<HostTcpStream> host;
-    std::optional<Ip6Address> address;  // Nothing means the server itself.
+    std::optional<ConnInfo> other;      // Another server than the one of this proxy.
+    std::optional<Ip6Address> address;  // Behind the server. Nothing means the server.
     std::uint16_t port = 0U;
   };
 
@@ -182,15 +170,21 @@ class SocksProxy {
 
   struct Connection {
     std::shared_ptr<HostTcpStream> host;
-    std::shared_ptr<LwipTcpStream> tunnel;
-    std::unique_ptr<HostRelay> relay;  // Set once the client has its reply.
+    ServerPointer server;
+    bool other = false;  // Not the server of this proxy.
+    std::optional<Ip6Address> address;
+    std::uint16_t port = 0U;
+    std::chrono::steady_clock::time_point deadline{};
+    std::shared_ptr<LwipTcpStream> tunnel{};  // Set once the server is connected.
+    std::unique_ptr<HostRelay> relay{};       // Set once the client has its reply.
     bool finished = false;
   };
 
   void begin_handshake(const std::shared_ptr<HostTcpStream>& host) {
     auto queue = handshakes_;
     const auto server_address = server_address_;
-    std::thread([host, queue, server_address] {
+    const bool has_server = server_ != nullptr;
+    std::thread([host, queue, server_address, has_server] {
       try {
         const auto greeting = read_exact(host, 2U);
         if (greeting[0] != 0x05U || greeting[1] == 0U) {
@@ -263,13 +257,12 @@ class SocksProxy {
           return;
         }
 
-        std::optional<Ip6Address> address;
-        if (!is_socks_server_name(target_host, server_address)) {
-          if (!is_other_tailcat_address(target_host)) {
-            address = resolve_exit_node_address(target_host);
-          }
-          if (!address) {
-            socks_reply(host, 0x04U);
+        HandshakeResult result{host, std::nullopt, std::nullopt, port};
+        if (!has_server || !is_socks_server_name(target_host, server_address)) {
+          result.other = parse_socks_tailcat_address(target_host);
+          if (!result.other && has_server) result.address = resolve_exit_node_address(target_host);
+          if (!result.other && !result.address) {
+            socks_reply(host, has_server ? 0x04U : 0x02U);
             host->close();
             return;
           }
@@ -280,7 +273,7 @@ class SocksProxy {
           host->close();
           return;
         }
-        queue->ready.push_back(HandshakeResult{host, address, port});
+        queue->ready.push_back(std::move(result));
       } catch (...) {
         host->close();
       }
@@ -315,15 +308,13 @@ class SocksProxy {
     while (!ready.empty()) {
       auto item = std::move(ready.front());
       ready.pop_front();
+      Connection connection{item.host, server_, item.other.has_value(), item.address, item.port,
+                            std::chrono::steady_clock::now() + kDialTimeout};
       try {
-        auto tunnel = data_.dial(item.address.value_or(data_.server_address()), item.port);
-        connections_.push_back(Connection{item.host, std::move(tunnel), nullptr});
-      } catch (...) {
-        try {
-          socks_reply(item.host, 0x01U);
-        } catch (...) {
-        }
-        item.host->close();
+        if (item.other) connection.server = network_.connect(*item.other);
+        connections_.push_back(std::move(connection));
+      } catch (const std::exception& e) {
+        refuse(connection, 0x01U, e.what());
       }
     }
   }
@@ -335,28 +326,45 @@ class SocksProxy {
       return;
     }
     try {
-      if (connection.tunnel->failed()) {
-        connection.finished = true;
-        socks_reply(connection.host, 0x05U);
-      } else if (connection.tunnel->connected()) {
+      if (!connection.tunnel && connection.server->ready()) {
+        connection.tunnel = network_.dial(
+            connection.address.value_or(connection.server->address()), connection.port);
+      }
+      if (connection.tunnel && connection.tunnel->failed()) {
+        return refuse(connection, 0x05U, connection.tunnel->error());
+      }
+      if (connection.tunnel && connection.tunnel->connected()) {
         socks_reply(connection.host, 0x00U);
-        connection.relay =
-            std::make_unique<HostRelay>(connection.host, connection.tunnel);
+        connection.relay = std::make_unique<HostRelay>(connection.host, connection.tunnel);
         connection.relay->pump();
         connection.finished = connection.relay->finished();
         return;
       }
-    } catch (...) {
-      connection.finished = true;
-    }
-    if (connection.finished) {
-      connection.tunnel->close();
-      connection.host->close();
+      if (std::chrono::steady_clock::now() < connection.deadline) return;
+      // A server that has started again needs a new tunnel.
+      if (connection.other && connection.tunnel) network_.forget(*connection.server);
+      refuse(connection, 0x04U, "no answer");
+    } catch (const std::exception& e) {
+      refuse(connection, 0x04U, e.what());
     }
   }
 
-  TailcatClientDataPlane& data_;
+  void refuse(Connection& connection, std::uint8_t code, const std::string& reason) const {
+    if (verbose_) std::cerr << "# SOCKS5 connection failed: " << reason << '\n';
+    try {
+      socks_reply(connection.host, code);
+    } catch (const std::exception&) {
+      // The client is gone already.
+    }
+    if (connection.tunnel) connection.tunnel->close();
+    connection.host->close();
+    connection.finished = true;
+  }
+
+  ClientNetwork& network_;
+  ServerPointer server_;
   std::string server_address_;
+  bool verbose_;
   SocksUdpRelay udp_;
   std::string bind_host_;
   std::shared_ptr<HostTcpListener> listener_;
@@ -395,55 +403,95 @@ SocksListenAddress parse_socks_listen_address(std::string_view value) {
                             parse_port(value.substr(first_colon + 1U), true)};
 }
 
-int run_socks_command(const std::vector<std::string>& args, bool verbose,
-                      std::string_view key_name) {
-  std::string listen = "127.0.0.1:0";
-  std::string address;
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const auto& arg = args[i];
-    if (arg == "--listen") {
-      if (++i >= args.size()) throw std::invalid_argument("--listen requires a value");
-      listen = args[i];
-    } else if (arg.rfind("--listen=", 0) == 0) {
-      listen = arg.substr(9U);
-    } else if (address.empty() && !arg.empty() && arg[0] != '-') {
-      address = arg;
+SocksArguments parse_socks_arguments(const std::vector<std::string>& args) {
+  SocksArguments out;
+  std::size_t i = 0U;
+  for (; i < args.size() && !args[i].empty() && args[i][0] == '-' && args[i] != "--"; ++i) {
+    if (const auto listen = take_option(args, i, "--listen")) {
+      out.listen = *listen;
     } else {
-      throw std::invalid_argument(
-          "native socks currently takes one fixed <tc-address> and no child command");
+      throw std::invalid_argument("unsupported socks option: " + args[i]);
     }
   }
-  if (address.empty()) {
-    throw std::invalid_argument("socks requires a fixed <tc-address>");
+  const auto find = [](const std::string& name) -> std::optional<std::string> {
+    try {
+      return find_program(name);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  };
+  if (i < args.size() && args[i] != "--") {
+    const auto& first = args[i];
+    if (parse_socks_tailcat_address(first)) {
+      out.address = first;
+      ++i;
+    } else if (!find(first)) {
+      if (first.find('.') == std::string::npos) {
+        throw std::invalid_argument(first + " is neither a tailcat address nor a program in PATH");
+      }
+      out.address = first;  // A DNS name that has the address.
+      ++i;
+    }
+  }
+  if (i < args.size() && args[i] == "--") {
+    if (++i == args.size()) throw std::invalid_argument("no command given after --");
+  }
+  out.command.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
+  if (!out.command.empty()) out.command.front() = find_program(out.command.front());
+  return out;
+}
+
+std::string socks_proxy_url(const std::string& host, std::uint16_t port) {
+  std::string reachable = host;
+  if (host.empty() || host == "0.0.0.0") reachable = "127.0.0.1";
+  if (host == "::") reachable = "::1";
+  if (reachable.find(':') != std::string::npos) reachable = '[' + reachable + ']';
+  return "socks5h://" + reachable + ':' + std::to_string(port);
+}
+
+int run_socks_command(const std::vector<std::string>& args, bool verbose,
+                      std::string_view key_name) {
+  const auto arguments = parse_socks_arguments(args);
+  const auto bind = parse_socks_listen_address(arguments.listen);
+  const auto identity = runtime_identity(std::string(key_name));
+  ClientNetwork network(identity, ClientNetwork::relays(identity, verbose));
+
+  std::shared_ptr<const ClientNetwork::Server> server;
+  std::string address;
+  if (!arguments.address.empty()) {
+    address = resolve_tailcat_address_argument(arguments.address).address;
+    server = network.connect(parse_tailcat_addr(address));
+    network.use_for_other_addresses(*server);
+    while (!server->ready()) network.pump_for(10ms);
   }
 
-  auto info = parse_tailcat_addr(address);
-  const auto region = resolve_region(info);
-  const auto node = primary_derp_node(region);
-  const auto identity = client_identity(key_name);
-  DerpHttpClient derp(node, identity, "tailcat");
-  derp.connect();
-  ReconnectingDerpTransport relay(derp, log_relay_change);
-  DirectTransport paths(relay, identity, direct_options(node, verbose));
-  TailcatClientDataPlane data(paths, identity, std::move(info));
-  data.connect(15s);
-
-  const auto bind = parse_socks_listen_address(listen);
-  SocksProxy proxy(data, bind.host, bind.port, address);
-  std::cerr << "# SOCKS5 listening on "
-            << (proxy.host().empty() ? std::string("0.0.0.0") : proxy.host())
-            << ':' << proxy.port() << '\n';
-  std::cerr << "# use the hostname server.tailcat for services on this Tailcat server; other "
-               "hosts need it to be an exit node\n";
-  if (verbose) {
-    std::cerr << "# SOCKS tunnel through DERP region " << region.region_id;
-    if (!region.region_code.empty()) std::cerr << " (" << region.region_code << ')';
-    std::cerr << '\n';
+  SocksProxy proxy(network, server, address, bind.host, bind.port, verbose);
+  const auto url = socks_proxy_url(proxy.host(), proxy.port());
+  const bool alone = arguments.command.empty();
+  if (alone || verbose) {
+    std::cerr << "# SOCKS5 listening on "
+              << (proxy.host().empty() ? "0.0.0.0:" + std::to_string(proxy.port())
+                                       : url.substr(url.find("//") + 2U))
+              << '\n';
+  }
+  if (alone && server) {
+    std::cerr << "# use the hostname server.tailcat for services on this Tailcat server; other "
+                 "hosts need it to be an exit node\n";
+  } else if (alone) {
+    std::cerr << "# use tailcat addresses as hostnames; other hosts need the address of an exit "
+                 "node as an argument\n";
   }
 
+  std::unique_ptr<ForegroundCommand> command;
+  if (!alone) {
+    command = std::make_unique<ForegroundCommand>(arguments.command,
+                                                  CommandEnvironment{{"all_proxy", url}});
+  }
   for (;;) {
-    (void)data.pump_for(10ms);
+    network.pump_for(10ms);
     proxy.poll();
+    if (!command) continue;
+    if (const auto code = command->poll_exit()) return *code;
   }
 }
 
